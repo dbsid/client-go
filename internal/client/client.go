@@ -343,8 +343,6 @@ func (c *RPCClient) recycleIdleConnArray() {
 }
 
 func (c *RPCClient) sendRequest(ctx context.Context, addr string, req *tikvrpc.Request, timeout time.Duration) (resp *tikvrpc.Response, err error) {
-	tikvrpc.AttachContext(req, req.Context)
-
 	var spanRPC opentracing.Span
 	if span := opentracing.SpanFromContext(ctx); span != nil && span.Tracer() != nil {
 		spanRPC = span.Tracer().StartSpan(fmt.Sprintf("rpcClient.SendRequest, region ID: %d, type: %s", req.RegionId, req.Type), opentracing.ChildOf(span.Context()))
@@ -352,13 +350,27 @@ func (c *RPCClient) sendRequest(ctx context.Context, addr string, req *tikvrpc.R
 		ctx = opentracing.ContextWithSpan(ctx, spanRPC)
 	}
 
-	if atomic.CompareAndSwapUint32(&c.idleNotify, 1, 0) {
+	if atomic.LoadUint32(&c.idleNotify) != 0 && atomic.CompareAndSwapUint32(&c.idleNotify, 1, 0) {
 		go c.recycleIdleConnArray()
 	}
 
+	// tidb-one: fast zero-protobuf in-process path before AttachContext allocation.
+	if timeout <= 0 && c.localStoreFor(addr, req) != nil {
+		getLocalCmdMetric(req.Type).err.Inc()
+		return nil, errors.WithStack(context.DeadlineExceeded)
+	}
+	fastResp, fastStatus, fastErr := c.sendRequestLocalFast(ctx, spanRPC, addr, req, timeout, true, false)
+	if fastStatus == localFastHandled {
+		return fastResp, fastErr
+	}
+
+	tikvrpc.AttachContext(req, req.Context)
+
 	// tidb-one: the in-process store is served without the gRPC pool.
-	if resp, ok, err := c.sendRequestLocal(ctx, spanRPC, addr, req, timeout); ok {
-		return resp, err
+	if fastStatus != localFastFallbackGRPC {
+		if resp, ok, err := c.sendRequestLocal(ctx, spanRPC, addr, req, timeout); ok {
+			return resp, err
+		}
 	}
 
 	// TiDB will not send batch commands to TiFlash, to resolve the conflict with Batch Cop Request.
@@ -452,7 +464,7 @@ func (c *RPCClient) sendRequest(ctx context.Context, addr string, req *tikvrpc.R
 }
 
 func collectRUV2FromExecDetails(ctx context.Context, details *kvrpcpb.ExecDetailsV2) {
-	if ctx == nil || details == nil {
+	if ctx == nil || details == nil || details.RuV2 == nil {
 		return
 	}
 	ruDetails, _ := ctx.Value(util.RUDetailsCtxKey).(*util.RUDetails)

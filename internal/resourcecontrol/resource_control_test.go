@@ -183,3 +183,19 @@ func TestResponseInfoBatchedTasks(t *testing.T) {
 	assert.Equal(t, expectedReadBytes, info.ReadBytes())
 	assert.Equal(t, time.Duration(1000+100+200), info.KVCPU())
 }
+
+func TestShouldBypassParity(t *testing.T) {
+	assert.False(t, ShouldBypass(nil))
+	cases := []*tikvrpc.Request{
+		{Type: tikvrpc.CmdGet, Req: &kvrpcpb.GetRequest{}, Context: kvrpcpb.Context{RequestSource: ""}},
+		{Type: tikvrpc.CmdGet, Req: &kvrpcpb.GetRequest{}, Context: kvrpcpb.Context{RequestSource: "external_select"}},
+		{Type: tikvrpc.CmdGet, Req: &kvrpcpb.GetRequest{}, Context: kvrpcpb.Context{RequestSource: "xxx_internal_others"}},
+		{Type: tikvrpc.CmdCop, Req: &coprocessor.Request{Tp: reqTypeAnalyze}, Context: kvrpcpb.Context{RequestSource: "internal_stats"}},
+		{Type: tikvrpc.CmdGet, Req: &kvrpcpb.GetRequest{}, Context: kvrpcpb.Context{RequestSource: "internal_stats"}},
+		{Type: tikvrpc.CmdCopStream, Req: &coprocessor.Request{Tp: reqTypeAnalyze}, Context: kvrpcpb.Context{RequestSource: "internal_stats"}},
+		{Type: tikvrpc.CmdBatchCop, Req: &coprocessor.BatchRequest{Tp: reqTypeAnalyze}, Context: kvrpcpb.Context{RequestSource: "internal_stats"}},
+	}
+	for _, req := range cases {
+		assert.Equal(t, MakeRequestInfo(req).Bypass(), ShouldBypass(req), "source=%s type=%v", req.RequestSource, req.Type)
+	}
+}

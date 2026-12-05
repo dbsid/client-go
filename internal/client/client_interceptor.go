@@ -51,12 +51,13 @@ func (r interceptedClient) SendRequest(ctx context.Context, addr string, req *ti
 		if err != nil {
 			return nil, err
 		}
-		req.GetResourceControlContext().Penalty = penalty
+		rcCtx := req.GetResourceControlContext()
+		rcCtx.Penalty = penalty
 		// override request priority with resource group priority if it's not set.
 		// Get the priority at tikv side has some performance issue, so we pass it
 		// at client side. See: https://github.com/tikv/tikv/issues/15994 for more details.
-		if req.GetResourceControlContext().OverridePriority == 0 {
-			req.GetResourceControlContext().OverridePriority = uint64(priority)
+		if rcCtx.OverridePriority == 0 {
+			rcCtx.OverridePriority = uint64(priority)
 		}
 
 		if val := ctx.Value(util.RUDetailsCtxKey); val != nil {
@@ -97,12 +98,13 @@ func (r interceptedClient) SendRequestAsync(ctx context.Context, addr string, re
 			cb.Invoke(nil, err)
 			return
 		}
-		req.GetResourceControlContext().Penalty = penalty
+		rcCtx := req.GetResourceControlContext()
+		rcCtx.Penalty = penalty
 		// override request priority with resource group priority if it's not set.
 		// Get the priority at tikv side has some performance issue, so we pass it
 		// at client side. See: https://github.com/tikv/tikv/issues/15994 for more details.
-		if req.GetResourceControlContext().OverridePriority == 0 {
-			req.GetResourceControlContext().OverridePriority = uint64(priority)
+		if rcCtx.OverridePriority == 0 {
+			rcCtx.OverridePriority = uint64(priority)
 		}
 
 		var ruDetails *util.RUDetails
