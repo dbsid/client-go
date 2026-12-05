@@ -191,17 +191,14 @@ func (action actionPessimisticLock) handleSingleBatch(
 			LockOnlyIfExists: action.LockOnlyIfExists,
 		}
 		b.rcCtx.ResourceGroupName = c.resourceGroupName
-		b.req.Type = tikvrpc.CmdPessimisticLock
-		b.req.Req = &b.pessReq
-		b.req.Context = kvrpcpb.Context{
+		tikvrpc.InitRequest(&b.req, tikvrpc.CmdPessimisticLock, &b.pessReq, kvrpcpb.Context{
 			Priority:               c.priority,
 			SyncLog:                c.syncLog,
 			ResourceGroupTag:       action.ResourceGroupTag,
 			MaxExecutionDurationMs: uint64(client.MaxWriteExecutionTime.Milliseconds()),
 			RequestSource:          c.txn.GetRequestSource(),
 			ResourceControlContext: &b.rcCtx,
-			RequestOrigin:          tikvrpc.GetDefaultRequestOrigin(),
-		}
+		})
 		req = &b.req
 	} else {
 		mutations = make([]*kvrpcpb.Mutation, m.Len())

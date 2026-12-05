@@ -113,6 +113,24 @@ func (db *artDBWithContext) Reset() {
 	db.ART.Reset()
 }
 
+// RevertToCheckpoint reverts the underlying ART buffer under the write lock.
+func (db *artDBWithContext) RevertToCheckpoint(cp *arena.MemDBCheckpoint) {
+	if !db.skipMutex {
+		db.Lock()
+		defer db.Unlock()
+	}
+	db.ART.RevertToCheckpoint(cp)
+}
+
+// DiscardValues discards all values under the write lock.
+func (db *artDBWithContext) DiscardValues() {
+	if !db.skipMutex {
+		db.Lock()
+		defer db.Unlock()
+	}
+	db.ART.DiscardValues()
+}
+
 func (db *artDBWithContext) Get(_ context.Context, k []byte, _ ...kv.GetOption) (kv.ValueEntry, error) {
 	val, err := db.ART.Get(k)
 	if err != nil {

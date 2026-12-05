@@ -1232,7 +1232,11 @@ func (txn *KVTxn) CancelAggressiveLocking(ctx context.Context) {
 	// Currently the problem only exists in `DoneAggressiveLocking`, but we do the same to `CancelAggressiveLocking`
 	// to the two function consistent, and prevent for new panics that might be introduced in the future.
 	defer func() {
-		clear(txn.reusableAggressiveLockCtx.currentLockedKeys)
+		if len(txn.reusableAggressiveLockCtx.currentLockedKeys) > 64 {
+			txn.reusableAggressiveLockCtx.currentLockedKeys = nil
+		} else {
+			clear(txn.reusableAggressiveLockCtx.currentLockedKeys)
+		}
 		txn.reusableAggressiveLockCtx.lastRetryUnnecessaryLocks = nil
 		txn.aggressiveLockingContext = nil
 	}()
@@ -1271,7 +1275,11 @@ func (txn *KVTxn) DoneAggressiveLocking(ctx context.Context) {
 	// The usage of `defer` can be removed once we have other way to avoid the panicking.
 	// See: https://github.com/pingcap/tidb/issues/53540#issuecomment-2138089140
 	defer func() {
-		clear(txn.reusableAggressiveLockCtx.currentLockedKeys)
+		if len(txn.reusableAggressiveLockCtx.currentLockedKeys) > 64 {
+			txn.reusableAggressiveLockCtx.currentLockedKeys = nil
+		} else {
+			clear(txn.reusableAggressiveLockCtx.currentLockedKeys)
+		}
 		txn.reusableAggressiveLockCtx.lastRetryUnnecessaryLocks = nil
 		txn.aggressiveLockingContext = nil
 	}()

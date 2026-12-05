@@ -656,13 +656,41 @@ func (t *ART) Reset() {
 	t.vlogInvalid = false
 	t.size = 0
 	t.len = 0
-	t.allocator.nodeAllocator.Reset()
-	t.allocator.nodeAllocator.freeNode4 = t.allocator.nodeAllocator.freeNode4[:0]
-	t.allocator.nodeAllocator.freeNode16 = t.allocator.nodeAllocator.freeNode16[:0]
-	t.allocator.nodeAllocator.freeNode48 = t.allocator.nodeAllocator.freeNode48[:0]
-	t.allocator.nodeAllocator.unusedNode4 = t.allocator.nodeAllocator.unusedNode4[:0]
-	t.allocator.nodeAllocator.unusedNode16 = t.allocator.nodeAllocator.unusedNode16[:0]
-	t.allocator.nodeAllocator.unusedNode48 = t.allocator.nodeAllocator.unusedNode48[:0]
+	const maxReusableFreeListCap = 1 << 10
+	na := &t.allocator.nodeAllocator
+	na.Reset()
+	na.blockedSnapshotCnt.Store(0)
+	na.isUnusedNodeFreeing.Store(false)
+	if cap(na.freeNode4) > maxReusableFreeListCap {
+		na.freeNode4 = make([]arena.MemdbArenaAddr, 0, 1<<4)
+	} else {
+		na.freeNode4 = na.freeNode4[:0]
+	}
+	if cap(na.freeNode16) > maxReusableFreeListCap {
+		na.freeNode16 = make([]arena.MemdbArenaAddr, 0, 1<<3)
+	} else {
+		na.freeNode16 = na.freeNode16[:0]
+	}
+	if cap(na.freeNode48) > maxReusableFreeListCap {
+		na.freeNode48 = make([]arena.MemdbArenaAddr, 0, 1<<2)
+	} else {
+		na.freeNode48 = na.freeNode48[:0]
+	}
+	if cap(na.unusedNode4) > maxReusableFreeListCap {
+		na.unusedNode4 = nil
+	} else {
+		na.unusedNode4 = na.unusedNode4[:0]
+	}
+	if cap(na.unusedNode16) > maxReusableFreeListCap {
+		na.unusedNode16 = nil
+	} else {
+		na.unusedNode16 = na.unusedNode16[:0]
+	}
+	if cap(na.unusedNode48) > maxReusableFreeListCap {
+		na.unusedNode48 = nil
+	} else {
+		na.unusedNode48 = na.unusedNode48[:0]
+	}
 	t.allocator.vlogAllocator.Reset()
 	t.lastTraversedNode.Store(arena.NullU64Addr)
 	t.writtenTableCount = 0
