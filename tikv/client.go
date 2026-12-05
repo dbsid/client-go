@@ -68,6 +68,18 @@ type LocalStore = client.LocalStore
 // store's health feedback. See client.LocalHealthReporter.
 type LocalHealthReporter = client.LocalHealthReporter
 
+// LocalCmdCaller is optionally implemented by a LocalStore to dispatch fast
+// commands synchronously. See client.LocalCmdCaller.
+type LocalCmdCaller = client.LocalCmdCaller
+
+// LocalFastSyncStore is optionally implemented by a LocalStore to execute point
+// Get/BatchGet/PessimisticLock calls without protobuf marshaling.
+type LocalFastSyncStore = client.LocalFastSyncStore
+
+// LocalFastCopSyncStore is optionally implemented by a LocalStore to execute
+// unary DAG Coprocessor calls without outer protobuf marshaling.
+type LocalFastCopSyncStore = client.LocalFastCopSyncStore
+
 // ErrLocalStoreUnavailable tells the client to fall back to gRPC.
 var ErrLocalStoreUnavailable = client.ErrLocalStoreUnavailable
 

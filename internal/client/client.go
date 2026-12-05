@@ -355,7 +355,11 @@ func (c *RPCClient) sendRequest(ctx context.Context, addr string, req *tikvrpc.R
 	}
 
 	// tidb-one: fast zero-protobuf in-process path before AttachContext allocation.
-	fastResp, fastStatus, fastErr := c.sendRequestLocalFast(ctx, spanRPC, addr, req, timeout, false)
+	if timeout <= 0 && c.localStoreFor(addr, req) != nil {
+		getLocalCmdMetric(req.Type).err.Inc()
+		return nil, errors.WithStack(context.DeadlineExceeded)
+	}
+	fastResp, fastStatus, fastErr := c.sendRequestLocalFast(ctx, spanRPC, addr, req, timeout, true, false)
 	if fastStatus == localFastHandled {
 		return fastResp, fastErr
 	}

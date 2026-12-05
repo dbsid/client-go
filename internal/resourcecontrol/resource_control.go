@@ -83,6 +83,9 @@ func ShouldBypass(req *tikvrpc.Request) bool {
 }
 
 func shouldBypass(req *tikvrpc.Request) bool {
+	if req == nil {
+		return false
+	}
 	requestSource := req.GetRequestSource()
 	if len(requestSource) == 0 {
 		return false

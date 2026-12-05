@@ -59,7 +59,12 @@ func (c *RPCClient) SendRequestAsync(ctx context.Context, addr string, req *tikv
 		ctx = opentracing.ContextWithSpan(ctx, spanRPC)
 	}
 
+	traceHandedOff := false
 	finishTrace := func() {
+		if traceHandedOff {
+			return
+		}
+		traceHandedOff = true
 		if spanRPC != nil {
 			spanRPC.Finish()
 		}
@@ -67,6 +72,7 @@ func (c *RPCClient) SendRequestAsync(ctx context.Context, addr string, req *tikv
 			regionRPC.End()
 		}
 	}
+	defer finishTrace()
 
 	useCodec := c.option != nil && c.option.codec != nil
 	if useCodec {
@@ -80,7 +86,7 @@ func (c *RPCClient) SendRequestAsync(ctx context.Context, addr string, req *tikv
 
 	// tidb-one: fast zero-protobuf synchronous local path before AttachContext,
 	// ToBatchCommandsRequest, context.AfterFunc, and goroutine spawn.
-	fastResp, fastStatus, fastErr := c.sendRequestLocalFast(ctx, spanRPC, addr, req, 0, true)
+	fastResp, fastStatus, fastErr := c.sendRequestLocalFast(ctx, spanRPC, addr, req, 0, false, true)
 	if fastStatus == localFastHandled {
 		finishTrace()
 		if useCodec && fastErr == nil {
@@ -107,6 +113,7 @@ func (c *RPCClient) SendRequestAsync(ctx context.Context, addr string, req *tikv
 	// tidb-one: the in-process store is served without the gRPC pool.
 	if fastStatus != localFastFallbackGRPC {
 		if c.sendRequestAsyncLocal(ctx, addr, req, batchReq, cb, regionRPC, spanRPC, useCodec) {
+			traceHandedOff = true
 			return
 		}
 	}
@@ -126,6 +133,7 @@ func (c *RPCClient) SendRequestAsync(ctx context.Context, addr string, req *tikv
 		cb.Invoke(nil, err)
 		return
 	}
+	traceHandedOff = true
 
 	var (
 		storeMetrics = connPool.getStoreMetrics(req.Context.GetPeer().GetStoreId())
