@@ -36,7 +36,7 @@ import (
 func (c *RPCClient) SendRequestAsync(ctx context.Context, addr string, req *tikvrpc.Request, cb async.Callback[*tikvrpc.Response]) {
 	var err error
 
-	if atomic.CompareAndSwapUint32(&c.idleNotify, 1, 0) {
+	if atomic.LoadUint32(&c.idleNotify) != 0 && atomic.CompareAndSwapUint32(&c.idleNotify, 1, 0) {
 		go c.recycleIdleConnArray()
 	}
 
@@ -49,33 +49,66 @@ func (c *RPCClient) SendRequestAsync(ctx context.Context, addr string, req *tikv
 		return
 	}
 
-	regionRPC := trace.StartRegion(ctx, req.Type.String())
+	var regionRPC *trace.Region
+	if trace.IsEnabled() {
+		regionRPC = trace.StartRegion(ctx, req.Type.String())
+	}
 	spanRPC := opentracing.SpanFromContext(ctx)
 	if spanRPC != nil && spanRPC.Tracer() != nil {
 		spanRPC = spanRPC.Tracer().StartSpan(fmt.Sprintf("rpcClient.SendRequestAsync, region ID: %d, type: %s", req.RegionId, req.Type), opentracing.ChildOf(spanRPC.Context()))
 		ctx = opentracing.ContextWithSpan(ctx, spanRPC)
 	}
 
+	finishTrace := func() {
+		if spanRPC != nil {
+			spanRPC.Finish()
+		}
+		if regionRPC != nil {
+			regionRPC.End()
+		}
+	}
+
 	useCodec := c.option != nil && c.option.codec != nil
 	if useCodec {
 		req, err = c.option.codec.EncodeRequest(req)
 		if err != nil {
+			finishTrace()
 			cb.Invoke(nil, err)
 			return
 		}
 	}
+
+	// tidb-one: fast zero-protobuf synchronous local path before AttachContext,
+	// ToBatchCommandsRequest, context.AfterFunc, and goroutine spawn.
+	fastResp, fastStatus, fastErr := c.sendRequestLocalFast(ctx, spanRPC, addr, req, 0, true)
+	if fastStatus == localFastHandled {
+		finishTrace()
+		if useCodec && fastErr == nil {
+			fastResp, fastErr = c.option.codec.DecodeResponse(req, fastResp)
+		}
+		if cb.Executor() != nil {
+			cb.Schedule(fastResp, fastErr)
+		} else {
+			cb.Invoke(fastResp, fastErr)
+		}
+		return
+	}
+
 	tikvrpc.AttachContext(req, req.Context)
 
 	// ToBatchCommandsRequest should be called after all modifications to req are done.
 	batchReq := req.ToBatchCommandsRequest()
 	if batchReq == nil {
+		finishTrace()
 		cb.Invoke(nil, errors.New("unsupported request type: "+req.Type.String()))
 		return
 	}
 
 	// tidb-one: the in-process store is served without the gRPC pool.
-	if c.sendRequestAsyncLocal(ctx, addr, req, batchReq, cb, regionRPC, spanRPC, useCodec) {
-		return
+	if fastStatus != localFastFallbackGRPC {
+		if c.sendRequestAsyncLocal(ctx, addr, req, batchReq, cb, regionRPC, spanRPC, useCodec) {
+			return
+		}
 	}
 
 	// TODO(zyguan): If the client created `WithGRPCDialOptions(grpc.WithBlock())`, `getConnPool` might be blocked for
@@ -83,11 +116,13 @@ func (c *RPCClient) SendRequestAsync(ctx context.Context, addr string, req *tikv
 	// keep `getConnPool` synchronous for now.
 	connPool, err := c.getConnPool(addr, true)
 	if err != nil {
+		finishTrace()
 		cb.Invoke(nil, err)
 		return
 	}
 
 	if err := encodeRequestCmd(batchReq); err != nil {
+		finishTrace()
 		cb.Invoke(nil, err)
 		return
 	}
@@ -134,7 +169,9 @@ func (c *RPCClient) SendRequestAsync(ctx context.Context, addr string, req *tikv
 			}
 			spanRPC.Finish()
 		}
-		regionRPC.End()
+		if regionRPC != nil {
+			regionRPC.End()
+		}
 
 		// codec
 		if useCodec && err == nil {
