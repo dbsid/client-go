@@ -47,7 +47,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unsafe"
 
 	"github.com/VividCortex/ewma"
 	"github.com/dgryski/go-farm"
@@ -200,9 +199,8 @@ type KVTxn struct {
 	// resourceGroupName is the name of tenant resource group.
 	resourceGroupName string
 
-	aggressiveLockingContext  *aggressiveLockingContext
-	reusableAggressiveLockCtx aggressiveLockingContext
-	aggressiveLockingDirty    atomic.Bool
+	aggressiveLockingContext *aggressiveLockingContext
+	aggressiveLockingDirty   atomic.Bool
 
 	forUpdateTSChecks map[string]uint64
 
@@ -1172,19 +1170,11 @@ func (txn *KVTxn) StartAggressiveLocking() {
 	if txn.IsInAggressiveLockingMode() {
 		panic("Trying to start aggressive locking while it's already started")
 	}
-	ctx := &txn.reusableAggressiveLockCtx
-	currentLockedKeys := ctx.currentLockedKeys
-	if currentLockedKeys != nil {
-		clear(currentLockedKeys)
-	} else {
-		currentLockedKeys = make(map[string]tempLockBufferEntry)
-	}
-	*ctx = aggressiveLockingContext{
+	txn.aggressiveLockingContext = &aggressiveLockingContext{
 		lastRetryUnnecessaryLocks: nil,
-		currentLockedKeys:         currentLockedKeys,
+		currentLockedKeys:         make(map[string]tempLockBufferEntry),
 		startTime:                 time.Now(),
 	}
-	txn.aggressiveLockingContext = ctx
 }
 
 // RetryAggressiveLocking tells the transaction that the current statement will be retried (ends the current attempt
@@ -1232,12 +1222,6 @@ func (txn *KVTxn) CancelAggressiveLocking(ctx context.Context) {
 	// Currently the problem only exists in `DoneAggressiveLocking`, but we do the same to `CancelAggressiveLocking`
 	// to the two function consistent, and prevent for new panics that might be introduced in the future.
 	defer func() {
-		if len(txn.reusableAggressiveLockCtx.currentLockedKeys) > 64 {
-			txn.reusableAggressiveLockCtx.currentLockedKeys = nil
-		} else {
-			clear(txn.reusableAggressiveLockCtx.currentLockedKeys)
-		}
-		txn.reusableAggressiveLockCtx.lastRetryUnnecessaryLocks = nil
 		txn.aggressiveLockingContext = nil
 	}()
 
@@ -1275,12 +1259,6 @@ func (txn *KVTxn) DoneAggressiveLocking(ctx context.Context) {
 	// The usage of `defer` can be removed once we have other way to avoid the panicking.
 	// See: https://github.com/pingcap/tidb/issues/53540#issuecomment-2138089140
 	defer func() {
-		if len(txn.reusableAggressiveLockCtx.currentLockedKeys) > 64 {
-			txn.reusableAggressiveLockCtx.currentLockedKeys = nil
-		} else {
-			clear(txn.reusableAggressiveLockCtx.currentLockedKeys)
-		}
-		txn.reusableAggressiveLockCtx.lastRetryUnnecessaryLocks = nil
 		txn.aggressiveLockingContext = nil
 	}()
 
@@ -1302,7 +1280,7 @@ func (txn *KVTxn) DoneAggressiveLocking(ctx context.Context) {
 		if (entry.HasCheckExistence || entry.HasReturnValue) && !entry.Value.Exists {
 			setValExists = tikv.SetKeyLockedValueNotExists
 		}
-		memBuffer.UpdateFlags(unsafe.Slice(unsafe.StringData(key), len(key)), tikv.SetKeyLocked, tikv.DelNeedCheckExists, setValExists)
+		memBuffer.UpdateFlags([]byte(key), tikv.SetKeyLocked, tikv.DelNeedCheckExists, setValExists)
 
 		if _, ok := txn.forUpdateTSChecks[key]; !ok {
 			txn.forUpdateTSChecks[key] = entry.ActualLockForUpdateTS
@@ -1643,44 +1621,18 @@ func (txn *KVTxn) lockKeysWithSharedLockUpgrade(
 	return nil
 }
 
-func (txn *KVTxn) enrichLockKeysCtx(ctx context.Context) context.Context {
+func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func(), keysInput ...[]byte) error {
 	if txn.interceptor != nil {
 		// User has called txn.SetRPCInterceptor() to explicitly set an interceptor, we
 		// need to bind it to ctx so that the internal client can perceive and execute
 		// it before initiating an RPC request.
 		ctx = interceptor.WithRPCInterceptor(ctx, txn.interceptor)
 	}
-	return context.WithValue(ctx, util.RequestSourceKey, *txn.RequestSource)
-}
 
-func (txn *KVTxn) finishLockKeys(ctx context.Context, lockCtx *tikv.LockCtx, startTime time.Time) {
-	elapsed := time.Since(startTime)
-	if lockCtx.InShareMode {
-		if txn.isInternal() {
-			metrics.TxnCmdHistogramWithSharedLockKeysInternal.Observe(elapsed.Seconds())
-		} else {
-			metrics.TxnCmdHistogramWithSharedLockKeysGeneral.Observe(elapsed.Seconds())
-		}
-	} else {
-		if txn.isInternal() {
-			metrics.TxnCmdHistogramWithLockKeysInternal.Observe(elapsed.Seconds())
-		} else {
-			metrics.TxnCmdHistogramWithLockKeysGeneral.Observe(elapsed.Seconds())
-		}
-	}
-	if lockCtx.Stats != nil {
-		lockCtx.Stats.TotalTime = elapsed
-		if ctxValue := ctx.Value(util.LockKeysDetailCtxKey); ctxValue != nil {
-			lockKeysDetail := ctxValue.(**util.LockKeysDetails)
-			*lockKeysDetail = lockCtx.Stats
-		}
-	}
-}
-
-func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func(), keysInput ...[]byte) error {
+	ctx = context.WithValue(ctx, util.RequestSourceKey, *txn.RequestSource)
 	// Exclude keys that are already locked.
 	var err error
-	var keys [][]byte
+	keys := make([][]byte, 0, len(keysInput))
 	startTime := time.Now()
 	txn.mu.Lock()
 	defer txn.mu.Unlock()
@@ -1688,17 +1640,34 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 	if err := txn.getTxnStateErr(); err != nil {
 		return err
 	}
-	ctxEnriched := false
-	if txn.IsInAggressiveLockingMode() {
-		ctx = txn.enrichLockKeysCtx(ctx)
-		ctxEnriched = true
-		err = txn.exitAggressiveLockingIfInapplicable(ctx, lockCtx, keysInput)
-		if err != nil {
-			return err
-		}
+	err = txn.exitAggressiveLockingIfInapplicable(ctx, lockCtx, keysInput)
+	if err != nil {
+		return err
 	}
 
-	defer txn.finishLockKeys(ctx, lockCtx, startTime)
+	defer func() {
+		if lockCtx.InShareMode {
+			if txn.isInternal() {
+				metrics.TxnCmdHistogramWithSharedLockKeysInternal.Observe(time.Since(startTime).Seconds())
+			} else {
+				metrics.TxnCmdHistogramWithSharedLockKeysGeneral.Observe(time.Since(startTime).Seconds())
+			}
+		} else {
+			if txn.isInternal() {
+				metrics.TxnCmdHistogramWithLockKeysInternal.Observe(time.Since(startTime).Seconds())
+			} else {
+				metrics.TxnCmdHistogramWithLockKeysGeneral.Observe(time.Since(startTime).Seconds())
+			}
+		}
+		if lockCtx.Stats != nil {
+			lockCtx.Stats.TotalTime = time.Since(startTime)
+			ctxValue := ctx.Value(util.LockKeysDetailCtxKey)
+			if ctxValue != nil {
+				lockKeysDetail := ctxValue.(**util.LockKeysDetails)
+				*lockKeysDetail = lockCtx.Stats
+			}
+		}
+	}()
 	if fn != nil {
 		defer fn()
 	}
@@ -1727,7 +1696,7 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 	memBuf := txn.us.GetMemBuffer()
 	// Avoid data race with concurrent updates to the memBuf
 	memBuf.RLock()
-	var upgradeKeys [][]byte
+	upgradeKeys := make([][]byte, 0, len(keysInput))
 	for _, key := range keysInput {
 		// The value of lockedMap is only used by pessimistic transactions.
 		var valueExist, locked, lockedInShareMode, checkKeyExists bool
@@ -1768,16 +1737,7 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 		} else if !locked || isInLastAggressiveLockingStage {
 			// Locks acquired in the previous aggressive locking stage might need to be updated later in
 			// `filterAggressiveLockedKeys`.
-			if keys == nil {
-				if len(keysInput) == 1 {
-					keys = keysInput
-				} else {
-					keys = make([][]byte, 0, len(keysInput))
-					keys = append(keys, key)
-				}
-			} else {
-				keys = append(keys, key)
-			}
+			keys = append(keys, key)
 		}
 		if locked && txn.IsPessimistic() {
 			if checkKeyExists && valueExist {
@@ -1798,9 +1758,6 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 
 	if len(keys) == 0 && len(upgradeKeys) == 0 {
 		return nil
-	}
-	if !ctxEnriched {
-		ctx = txn.enrichLockKeysCtx(ctx)
 	}
 	if len(upgradeKeys) > 0 && lockCtx.ForUpdateTS == 0 {
 		return errors.New("shared lock upgrade requires ForUpdateTS to be greater than zero")
@@ -1831,15 +1788,13 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 		}
 	}
 	if len(upgradeKeys) > 0 {
-		if len(keys) > 1 {
+		if len(keys) > 0 {
 			keys = deduplicateKeys(keys)
 		}
 		upgradeKeys = deduplicateKeys(upgradeKeys)
 		return txn.lockKeysWithSharedLockUpgrade(ctx, lockCtx, keys, upgradeKeys)
 	}
-	if len(keys) > 1 {
-		keys = deduplicateKeys(keys)
-	}
+	keys = deduplicateKeys(keys)
 	checkedExistence := false
 	filteredAggressiveLockedKeysCount := 0
 	var assignedPrimaryKey bool
@@ -1951,7 +1906,7 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 				if lockCtx.MaxLockedWithConflictTS > rollbackForUpdateTS {
 					rollbackForUpdateTS = lockCtx.MaxLockedWithConflictTS
 				}
-				wg := txn.asyncPessimisticRollback(ctx, slices.Clone(allKeys), rollbackForUpdateTS)
+				wg := txn.asyncPessimisticRollback(ctx, allKeys, rollbackForUpdateTS)
 				txn.lockedCnt -= len(allKeys) - len(keys)
 				if txn.IsInAggressiveLockingMode() {
 					for _, k := range allKeys {
@@ -1991,24 +1946,17 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 	}
 	skippedLockKeys := 0
 	err = nil
-	inAggressive := txn.IsInAggressiveLockingMode()
-	hasValues := len(lockCtx.Values) > 0
 	for _, key := range keys {
 		valExists := true
 		// PointGet and BatchPointGet will return value in pessimistic lock response, the value may not exist.
 		// For other lock modes, the locked key values always exist.
-		var (
-			keyStr string
-			val    tikv.ReturnedValue
-			ok     bool
-		)
-		if hasValues {
-			keyStr = string(key)
-			if val, ok = lockCtx.Values[keyStr]; ok {
-				if lockCtx.ReturnValues || checkedExistence || val.LockedWithConflictTS != 0 {
-					if !val.Exists {
-						valExists = false
-					}
+		keyStr := string(key)
+		var val tikv.ReturnedValue
+		var ok bool
+		if val, ok = lockCtx.Values[keyStr]; ok {
+			if lockCtx.ReturnValues || checkedExistence || val.LockedWithConflictTS != 0 {
+				if !val.Exists {
+					valExists = false
 				}
 			}
 		}
@@ -2019,7 +1967,7 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 			continue
 		}
 
-		if inAggressive {
+		if txn.IsInAggressiveLockingMode() {
 			actualForUpdateTS := lockCtx.ForUpdateTS
 			if val.LockedWithConflictTS > actualForUpdateTS {
 				actualForUpdateTS = val.LockedWithConflictTS
@@ -2028,9 +1976,6 @@ func (txn *KVTxn) lockKeys(ctx context.Context, lockCtx *tikv.LockCtx, fn func()
 				// commitTS is greater than lockCtx.ForUpdateTS. Therefore, this branch should never be executed.
 				err = errors.Errorf("pessimistic lock request to key %v returns LockedWithConflictTS(%v) not greater than requested ForUpdateTS(%v)",
 					redact.Key(key), val.LockedWithConflictTS, lockCtx.ForUpdateTS)
-			}
-			if !hasValues {
-				keyStr = string(key)
 			}
 			txn.aggressiveLockingContext.currentLockedKeys[keyStr] = tempLockBufferEntry{
 				HasReturnValue:        lockCtx.ReturnValues,

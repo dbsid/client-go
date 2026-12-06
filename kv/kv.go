@@ -53,10 +53,8 @@ type lockWaitTimeInMs struct {
 	value int64
 }
 
-var defaultLockWaitTimeVal = lockWaitTimeInMs{value: LockAlwaysWait}
-
 func defaultLockWaitTime() *lockWaitTimeInMs {
-	return &defaultLockWaitTimeVal
+	return &lockWaitTimeInMs{value: LockAlwaysWait}
 }
 
 // LockCtx contains information for LockKeys method.
@@ -64,7 +62,6 @@ type LockCtx struct {
 	Killed           *uint32
 	ForUpdateTS      uint64
 	lockWaitTime     *lockWaitTimeInMs
-	lockWaitTimeBuf  lockWaitTimeInMs
 	WaitStartTime    time.Time
 	ReturnValues     bool
 	CheckExistence   bool
@@ -74,8 +71,6 @@ type LockCtx struct {
 	// locks already held by the transaction to exclusive locks.
 	AllowSharedLockUpgrade  bool
 	Values                  map[string]ReturnedValue
-	reusableValues          map[string]ReturnedValue
-	reusableValuesOversized bool
 	MaxLockedWithConflictTS uint64
 	ValuesLock              sync.Mutex
 	LockExpired             *uint32
@@ -101,50 +96,18 @@ func (ctx *LockCtx) LockWaitTime() int64 {
 
 // NewLockCtx creates a LockCtx.
 func NewLockCtx(forUpdateTS uint64, lockWaitTime int64, waitStartTime time.Time) *LockCtx {
-	ctx := &LockCtx{
-		ForUpdateTS:     forUpdateTS,
-		lockWaitTimeBuf: lockWaitTimeInMs{value: lockWaitTime},
-		WaitStartTime:   waitStartTime,
+	return &LockCtx{
+		ForUpdateTS:   forUpdateTS,
+		lockWaitTime:  &lockWaitTimeInMs{value: lockWaitTime},
+		WaitStartTime: waitStartTime,
 	}
-	ctx.lockWaitTime = &ctx.lockWaitTimeBuf
-	return ctx
-}
-
-// Reset reinitializes a pooled LockCtx for reuse while stashing its cleared
-// Values map for subsequent InitReturnValues / InitCheckExistence calls.
-func (ctx *LockCtx) Reset(forUpdateTS uint64, lockWaitTime int64, waitStartTime time.Time) {
-	vals := ctx.Values
-	if vals == nil {
-		vals = ctx.reusableValues
-	}
-	if vals != nil {
-		if ctx.reusableValuesOversized || len(vals) > 64 {
-			vals = nil
-		} else if len(vals) > 0 {
-			clear(vals)
-		}
-	}
-	*ctx = LockCtx{
-		ForUpdateTS:     forUpdateTS,
-		lockWaitTimeBuf: lockWaitTimeInMs{value: lockWaitTime},
-		WaitStartTime:   waitStartTime,
-		reusableValues:  vals,
-	}
-	ctx.lockWaitTime = &ctx.lockWaitTimeBuf
 }
 
 // InitReturnValues creates the map to store returned value.
 func (ctx *LockCtx) InitReturnValues(capacity int) {
 	ctx.ReturnValues = true
 	if ctx.Values == nil {
-		if ctx.reusableValues != nil && capacity <= 64 {
-			ctx.Values = ctx.reusableValues
-			ctx.reusableValues = nil
-		} else {
-			ctx.reusableValues = nil
-			ctx.reusableValuesOversized = capacity > 64
-			ctx.Values = make(map[string]ReturnedValue, capacity)
-		}
+		ctx.Values = make(map[string]ReturnedValue, capacity)
 	}
 }
 
@@ -152,14 +115,7 @@ func (ctx *LockCtx) InitReturnValues(capacity int) {
 func (ctx *LockCtx) InitCheckExistence(capacity int) {
 	ctx.CheckExistence = true
 	if ctx.Values == nil {
-		if ctx.reusableValues != nil && capacity <= 64 {
-			ctx.Values = ctx.reusableValues
-			ctx.reusableValues = nil
-		} else {
-			ctx.reusableValues = nil
-			ctx.reusableValuesOversized = capacity > 64
-			ctx.Values = make(map[string]ReturnedValue, capacity)
-		}
+		ctx.Values = make(map[string]ReturnedValue, capacity)
 	}
 }
 
