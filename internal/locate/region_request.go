@@ -115,9 +115,6 @@ type RegionRequestSender struct {
 	storeAddr         string
 	rpcError          error
 	replicaSelector   *replicaSelector
-	inlineSelector    replicaSelector
-	inlineReplica     replica
-	inlineReplicas    [1]*replica
 	failStoreIDs      map[uint64]struct{}
 	failProxyStoreIDs map[uint64]struct{}
 	Stats             *RegionRequestRuntimeStats
@@ -890,7 +887,7 @@ func (s *RegionRequestSender) getRPCContext(
 	switch et {
 	case tikvrpc.TiKV:
 		if s.replicaSelector == nil {
-			selector, err := initReplicaSelector(&s.inlineSelector, &s.inlineReplica, &s.inlineReplicas, s.regionCache, regionID, req, opts...)
+			selector, err := newReplicaSelector(s.regionCache, regionID, req, opts...)
 			if err != nil || selector == nil {
 				return nil, err
 			}
@@ -913,9 +910,6 @@ func (s *RegionRequestSender) getRPCContext(
 
 func (s *RegionRequestSender) reset() {
 	s.replicaSelector = nil
-	s.inlineSelector = replicaSelector{}
-	s.inlineReplica = replica{}
-	s.inlineReplicas[0] = nil
 	s.failStoreIDs = nil
 	s.failProxyStoreIDs = nil
 }

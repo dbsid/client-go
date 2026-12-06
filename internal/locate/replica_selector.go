@@ -68,20 +68,11 @@ func disableReadFeaturesForNextGen(req *tikvrpc.Request) {
 func newReplicaSelector(
 	regionCache *RegionCache, regionID RegionVerID, req *tikvrpc.Request, opts ...StoreSelectorOption,
 ) (*replicaSelector, error) {
-	return initReplicaSelector(&replicaSelector{}, nil, nil, regionCache, regionID, req, opts...)
-}
-
-func initReplicaSelector(
-	dst *replicaSelector,
-	inlineRep *replica,
-	inlineReps *[1]*replica,
-	regionCache *RegionCache, regionID RegionVerID, req *tikvrpc.Request, opts ...StoreSelectorOption,
-) (*replicaSelector, error) {
 	cachedRegion := regionCache.GetCachedRegionWithRLock(regionID)
 	if cachedRegion == nil || !cachedRegion.isValid() {
 		return nil, nil
 	}
-	replicas := buildTiKVReplicasInto(cachedRegion, inlineRep, inlineReps)
+	replicas := buildTiKVReplicas(cachedRegion)
 	option := storeSelectorOp{}
 	for _, op := range opts {
 		op(&option)
@@ -90,7 +81,7 @@ func initReplicaSelector(
 	if req.ReplicaReadType == kv.ReplicaReadPreferLeader {
 		WithPerferLeader()(&option)
 	}
-	*dst = replicaSelector{
+	selector := &replicaSelector{
 		baseReplicaSelector: baseReplicaSelector{
 			regionCache:   regionCache,
 			region:        cachedRegion,
@@ -104,39 +95,21 @@ func initReplicaSelector(
 		target:          nil,
 		attempts:        0,
 	}
-	return dst, nil
+	return selector, nil
 }
 
 func buildTiKVReplicas(region *Region) []*replica {
-	return buildTiKVReplicasInto(region, nil, nil)
-}
-
-func buildTiKVReplicasInto(region *Region, inlineRep *replica, inlineReps *[1]*replica) []*replica {
 	regionStore := region.getStore()
-	idxs := regionStore.accessIndex[tiKVOnly]
-	var replicas []*replica
-	if len(idxs) == 1 && inlineRep != nil && inlineReps != nil {
-		storeIdx := idxs[0]
-		*inlineRep = replica{
-			store:    regionStore.stores[storeIdx],
-			peer:     region.meta.Peers[storeIdx],
-			epoch:    regionStore.storeEpochs[storeIdx],
-			attempts: 0,
-		}
-		inlineReps[0] = inlineRep
-		replicas = inlineReps[:]
-	} else {
-		replicas = make([]*replica, 0, len(idxs))
-		for _, storeIdx := range idxs {
-			replicas = append(
-				replicas, &replica{
-					store:    regionStore.stores[storeIdx],
-					peer:     region.meta.Peers[storeIdx],
-					epoch:    regionStore.storeEpochs[storeIdx],
-					attempts: 0,
-				},
-			)
-		}
+	replicas := make([]*replica, 0, regionStore.accessStoreNum(tiKVOnly))
+	for _, storeIdx := range regionStore.accessIndex[tiKVOnly] {
+		replicas = append(
+			replicas, &replica{
+				store:    regionStore.stores[storeIdx],
+				peer:     region.meta.Peers[storeIdx],
+				epoch:    regionStore.storeEpochs[storeIdx],
+				attempts: 0,
+			},
+		)
 	}
 
 	if val, err := util.EvalFailpoint("newReplicaSelectorInitialAttemptedTime"); err == nil {

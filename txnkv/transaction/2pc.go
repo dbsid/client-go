@@ -1279,8 +1279,9 @@ func (m *minCommitTsManager) getRequiredWriteAccess() WriteAccessLevel {
 }
 
 type ttlManager struct {
-	state ttlManagerState
-	ch    chan struct{}
+	state   ttlManagerState
+	ch      chan struct{}
+	lockCtx *kv.LockCtx
 }
 
 func (tm *ttlManager) run(c *twoPhaseCommitter, lockCtx *kv.LockCtx, isPipelinedTxn bool) {
@@ -1293,15 +1294,9 @@ func (tm *ttlManager) run(c *twoPhaseCommitter, lockCtx *kv.LockCtx, isPipelined
 		return
 	}
 	tm.ch = make(chan struct{})
-	// Capture Killed and LockExpired by value instead of retaining *kv.LockCtx,
-	// because callers may reset and recycle LockCtx via sync.Pool once LockKeys returns.
-	var killed, lockExpired *uint32
-	if lockCtx != nil {
-		killed = lockCtx.Killed
-		lockExpired = lockCtx.LockExpired
-	}
+	tm.lockCtx = lockCtx
 
-	go keepAlive(c, tm.ch, tm, c.primary(), killed, lockExpired, isPipelinedTxn)
+	go keepAlive(c, tm.ch, tm, c.primary(), lockCtx, isPipelinedTxn)
 }
 
 func (tm *ttlManager) close() {
@@ -1328,7 +1323,7 @@ const broadcastMaxBackoff = 10000
 // For pipelined transactions, it also updates min_commit_ts, and broadcasts it to all TiKVs.
 func keepAlive(
 	c *twoPhaseCommitter, closeCh chan struct{}, tm *ttlManager, primaryKey []byte,
-	killed, lockExpired *uint32, isPipelinedTxn bool,
+	lockCtx *kv.LockCtx, isPipelinedTxn bool,
 ) {
 	// Ticker is set to 1/2 of the ManagedLockTTL.
 	ticker := time.NewTicker(time.Duration(atomic.LoadUint64(&ManagedLockTTL)) * time.Millisecond / 2)
@@ -1345,7 +1340,7 @@ func keepAlive(
 			return
 		case <-ticker.C:
 			// If kill signal is received, the ttlManager should exit.
-			if killed != nil && atomic.LoadUint32(killed) != 0 {
+			if lockCtx != nil && lockCtx.Killed != nil && atomic.LoadUint32(lockCtx.Killed) != 0 {
 				return
 			}
 			bo := retry.NewBackofferWithVars(context.Background(), keepAliveMaxBackoff, c.txn.vars)
@@ -1373,8 +1368,8 @@ func keepAlive(
 				metrics.TiKVTTLLifeTimeReachCounter.Inc()
 				// the pessimistic locks may expire if the ttl manager has timed out, set `LockExpired` flag
 				// so that this transaction could only commit or rollback with no more statement executions
-				if c.isPessimistic && lockExpired != nil {
-					atomic.StoreUint32(lockExpired, 1)
+				if c.isPessimistic && lockCtx != nil && lockCtx.LockExpired != nil {
+					atomic.StoreUint32(lockCtx.LockExpired, 1)
 				}
 				if isPipelinedTxn {
 					// the pipelined txn can last a long time after max ttl exceeded.

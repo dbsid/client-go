@@ -134,58 +134,27 @@ func IsRequestSourceInternal(reqSrc *RequestSource) bool {
 
 // GetRequestSource gets the request_source field of the request.
 func (r *RequestSource) GetRequestSource() string {
+	source := SourceUnknown
+	origin := ExternalRequest
 	if r == nil || (len(r.RequestSourceType) == 0 && len(r.ExplicitRequestSourceType) == 0) {
 		// if r.RequestSourceType and r.ExplicitRequestSourceType are not set, it's mostly possible that r.RequestSourceInternal is not set
 		// to avoid internal requests be marked as external(default value), return unknown source here.
-		return SourceUnknown
+		return source
 	}
-	source := SourceUnknown
-	if len(r.RequestSourceType) > 0 {
-		source = r.RequestSourceType
-	}
-	if len(r.ExplicitRequestSourceType) == 0 || r.ExplicitRequestSourceType == r.RequestSourceType {
-		if !r.RequestSourceInternal {
-			switch source {
-			case "Select":
-				return "external_Select"
-			case "Update":
-				return "external_Update"
-			case "Insert":
-				return "external_Insert"
-			case "Delete":
-				return "external_Delete"
-			case "Commit":
-				return "external_Commit"
-			case "Rollback":
-				return "external_Rollback"
-			case "Begin":
-				return "external_Begin"
-			case "Execute":
-				return "external_Execute"
-			case "general":
-				return "external_general"
-			case "PointGet":
-				return "external_PointGet"
-			case "BatchPointGet":
-				return "external_BatchPointGet"
-			}
-			return ExternalRequest + "_" + source
-		}
-		switch source {
-		case InternalTxnOthers:
-			return "internal_others"
-		case InternalTxnStats:
-			return "internal_stats"
-		case InternalTxnGC:
-			return "internal_gc"
-		}
-		return InternalRequest + "_" + source
-	}
-	origin := ExternalRequest
 	if r.RequestSourceInternal {
 		origin = InternalRequest
 	}
-	return origin + "_" + source + "_" + r.ExplicitRequestSourceType
+	labelList := make([]string, 0, 3)
+	labelList = append(labelList, origin)
+	if len(r.RequestSourceType) > 0 {
+		source = r.RequestSourceType
+	}
+	labelList = append(labelList, source)
+	if len(r.ExplicitRequestSourceType) > 0 && r.ExplicitRequestSourceType != r.RequestSourceType {
+		labelList = append(labelList, r.ExplicitRequestSourceType)
+	}
+
+	return strings.Join(labelList, "_")
 }
 
 // RequestSourceFromCtx extract source from passed context.
