@@ -96,6 +96,148 @@ type LocalFastCopSyncStore interface {
 	CallCopSync(ctx context.Context, reqCtx *kvrpcpb.Context, req *coprocessor.Request) (resp *coprocessor.Response, handled bool, err error)
 }
 
+// LocalDirectGetReq is a flat, stack-allocatable request for direct local
+// synchronous point Get calls bypassing RegionRequestSender and protobuf structs.
+type LocalDirectGetReq struct {
+	ClusterID              uint64
+	RegionID               uint64
+	EpochConfVer           uint64
+	EpochVersion           uint64
+	PeerID                 uint64
+	PeerStoreID            uint64
+	PeerRole               int32
+	MaxExecutionDurationMs uint64
+	OverridePriority       uint64
+	PenaltyTotalCpuTimeMs  float64
+	PenaltyWriteBytes      float64
+	TaskID                 uint64
+	ResolvedLocks          [4]uint64
+	ResolvedLocksLen       uint8
+	Priority               int32
+	IsolationLevel         int32
+	RequestOrigin          int32
+	BusyThresholdMs        uint32
+	NotFillCache           bool
+	RecordTimeStat         bool
+	RecordScanStat         bool
+	RequestSource          string
+	ResourceGroupName      string
+	Key                    []byte
+	Version                uint64
+	NeedCommitTS           bool
+}
+
+// LocalDirectGetResp is a flat, stack-allocatable response for direct local
+// synchronous point Get calls.
+type LocalDirectGetResp struct {
+	Value                 []byte
+	ValueBuf              []byte
+	CommitTS              uint64
+	NotFound              bool
+	TotalRPCWallTimeNs    uint64
+	ProcessWallTimeNs     uint64
+	WaitWallTimeNs        uint64
+	GetSnapshotNanos      uint64
+	TotalVersions         uint64
+	ProcessedVersions     uint64
+	ProcessedVersionsSize uint64
+}
+
+// LocalDirectGetStore is an optional interface implemented by a LocalStore
+// that executes point Get directly from flat structs without protobuf wrappers.
+type LocalDirectGetStore interface {
+	LocalStore
+	CallGetDirectSync(ctx context.Context, req *LocalDirectGetReq, resp *LocalDirectGetResp) (handled bool, err error)
+}
+
+// LocalDirectPrewriteMutation is a flat mutation for direct local 1PC Prewrite.
+type LocalDirectPrewriteMutation struct {
+	Op        int32
+	Assertion int32
+	Key       []byte
+	Value     []byte
+}
+
+// LocalDirectPrewriteReq is a flat, stack-allocatable request for direct local
+// synchronous optimistic 1PC Prewrite calls bypassing RegionRequestSender and
+// protobuf structs.
+type LocalDirectPrewriteReq struct {
+	ClusterID              uint64
+	RegionID               uint64
+	EpochConfVer           uint64
+	EpochVersion           uint64
+	PeerID                 uint64
+	PeerStoreID            uint64
+	PeerRole               int32
+	MaxExecutionDurationMs uint64
+	OverridePriority       uint64
+	PenaltyTotalCpuTimeMs  float64
+	PenaltyWriteBytes      float64
+	Priority               int32
+	RequestOrigin          int32
+	SyncLog                bool
+	RequestSource          string
+	ResourceGroupName      string
+	Mutations              [4]LocalDirectPrewriteMutation
+	MutationsLen           int
+	PrimaryLock            []byte
+	StartVersion           uint64
+	LockTTL                uint64
+	TxnSize                uint64
+	MinCommitTS            uint64
+	MaxCommitTS            uint64
+	ExpectedPrevCommitTS   uint64
+	AssertionLevel         int32
+	SkipConstraintCheck    bool
+}
+
+// LocalDirectPrewriteResp is a flat, stack-allocatable response for direct
+// local synchronous optimistic 1PC Prewrite calls.
+type LocalDirectPrewriteResp struct {
+	OnePcCommitTS         uint64
+	HasConflict           bool
+	ConflictStartTS       uint64
+	ConflictTS            uint64
+	ConflictCommitTS      uint64
+	ConflictReason        int32
+	ConflictKey           []byte
+	ConflictPrimary       []byte
+	TotalRPCWallTimeNs    uint64
+	ProcessWallTimeNs     uint64
+	WaitWallTimeNs        uint64
+	GetSnapshotNanos      uint64
+	TotalVersions         uint64
+	ProcessedVersions     uint64
+	ProcessedVersionsSize uint64
+}
+
+// LocalDirectPrewriteStore is an optional interface implemented by a LocalStore
+// that executes optimistic 1PC Prewrite directly from flat structs without
+// protobuf wrappers. Returning handled == false (with err == nil) must
+// guarantee that nothing was committed.
+type LocalDirectPrewriteStore interface {
+	LocalStore
+	CallPrewriteDirectSync(ctx context.Context, req *LocalDirectPrewriteReq, resp *LocalDirectPrewriteResp) (handled bool, err error)
+}
+
+// RecordLocalDirectCmdOK observes local command metrics for a direct fast call.
+func RecordLocalDirectCmdOK(cmd tikvrpc.CmdType, elapsed time.Duration) {
+	m := getLocalCmdMetric(cmd)
+	m.ok.Inc()
+	m.dur.Observe(elapsed.Seconds())
+}
+
+// RecordLocalDirectCmdErr observes a failed direct local command.
+func RecordLocalDirectCmdErr(cmd tikvrpc.CmdType) {
+	getLocalCmdMetric(cmd).err.Inc()
+}
+
+// RecordLocalDirectCmdFallback observes a direct local command that fell back
+// because the local store reported ErrLocalStoreUnavailable.
+func RecordLocalDirectCmdFallback(cmd tikvrpc.CmdType) {
+	getLocalCmdMetric(cmd).fallback.Inc()
+}
+
 // localFeedbackRetry is the wait before asking again when the store has no
 // feedback (not ready, or health feedback disabled).
 const localFeedbackRetry = 10 * time.Second
@@ -146,6 +288,20 @@ func SetDefaultLocalStore(store LocalStore) {
 	defaultLocalStore.Store(&localStoreHolder{store: store})
 }
 
+// HasDefaultLocalStore reports whether a process-wide embedded local store is
+// registered.
+func HasDefaultLocalStore() bool {
+	return defaultLocalStore.Load() != nil
+}
+
+// GetDefaultLocalStore returns the process-wide embedded local store, or nil.
+func GetDefaultLocalStore() LocalStore {
+	if h := defaultLocalStore.Load(); h != nil {
+		return h.store
+	}
+	return nil
+}
+
 // WithLocalStore sets the in-process store of the client. It overrides the
 // process-wide default.
 func WithLocalStore(store LocalStore) Opt {
@@ -153,6 +309,30 @@ func WithLocalStore(store LocalStore) Opt {
 		c.localStore = store
 		c.localStoreSet = true
 	}
+}
+
+// DirectLocalStore returns the in-process LocalStore configured on this
+// RPCClient, honoring WithLocalStore (including WithLocalStore(nil)) over the
+// process-wide default.
+func (c *RPCClient) DirectLocalStore() LocalStore {
+	if c == nil {
+		return nil
+	}
+	if c.option != nil && c.option.localStoreSet {
+		return c.option.localStore
+	}
+	return GetDefaultLocalStore()
+}
+
+// ResolveDirectLocalStore returns the LocalStore bound to cli when cli is a
+// standard RPCClient (optionally wrapped by interceptedClient). Arbitrary
+// custom or mock Client implementations return nil so direct calls never bypass
+// custom transport/mock wrappers.
+func ResolveDirectLocalStore(cli Client) LocalStore {
+	if provider, ok := cli.(interface{ DirectLocalStore() LocalStore }); ok {
+		return provider.DirectLocalStore()
+	}
+	return nil
 }
 
 func (c *RPCClient) localStoreFor(addr string, req *tikvrpc.Request) LocalStore {
@@ -329,13 +509,14 @@ func (c *RPCClient) sendRequestLocalFast(
 		copFast LocalFastCopSyncStore
 		fast    LocalFastSyncStore
 	)
-	if req.Type == tikvrpc.CmdCop {
+	switch req.Type {
+	case tikvrpc.CmdCop:
 		var ok bool
 		copFast, ok = store.(LocalFastCopSyncStore)
 		if !ok {
 			return nil, localFastMiss, nil
 		}
-	} else {
+	default:
 		var ok bool
 		fast, ok = store.(LocalFastSyncStore)
 		if !ok {

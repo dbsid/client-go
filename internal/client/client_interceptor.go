@@ -19,7 +19,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
 	"github.com/tikv/client-go/v2/internal/resourcecontrol"
+	"github.com/tikv/client-go/v2/kv"
 	"github.com/tikv/client-go/v2/tikvrpc"
 	"github.com/tikv/client-go/v2/tikvrpc/interceptor"
 	"github.com/tikv/client-go/v2/util"
@@ -42,27 +44,49 @@ func NewInterceptedClient(client Client) Client {
 	return interceptedClient{client}
 }
 
+// DirectLocalStore delegates to the wrapped client when it exposes an
+// in-process LocalStore. Custom/mock Client wrappers return nil.
+func (r interceptedClient) DirectLocalStore() LocalStore {
+	if provider, ok := r.Client.(interface{ DirectLocalStore() LocalStore }); ok {
+		return provider.DirectLocalStore()
+	}
+	return nil
+}
+
 func (r interceptedClient) SendRequest(ctx context.Context, addr string, req *tikvrpc.Request, timeout time.Duration) (resp *tikvrpc.Response, err error) {
 	var ruDetails *util.RUDetails
 
 	resourceGroupName, resourceControlInterceptor, reqInfo := getResourceControlInfo(ctx, req)
 	if resourceControlInterceptor != nil {
-		consumption, penalty, waitDuration, priority, err := resourceControlInterceptor.OnRequestWait(ctx, resourceGroupName, reqInfo)
-		if err != nil {
-			return nil, err
-		}
-		rcCtx := req.GetResourceControlContext()
-		rcCtx.Penalty = penalty
-		// override request priority with resource group priority if it's not set.
-		// Get the priority at tikv side has some performance issue, so we pass it
-		// at client side. See: https://github.com/tikv/tikv/issues/15994 for more details.
-		if rcCtx.OverridePriority == 0 {
-			rcCtx.OverridePriority = uint64(priority)
-		}
+		if skipPenalty, skipPriority, skipped := consumeSkipOnceRequestWaitRC(ctx); !skipped {
+			consumption, penalty, waitDuration, priority, err := resourceControlInterceptor.OnRequestWait(ctx, resourceGroupName, reqInfo)
+			if err != nil {
+				return nil, err
+			}
+			rcCtx := req.GetResourceControlContext()
+			rcCtx.Penalty = penalty
+			// override request priority with resource group priority if it's not set.
+			// Get the priority at tikv side has some performance issue, so we pass it
+			// at client side. See: https://github.com/tikv/tikv/issues/15994 for more details.
+			if rcCtx.OverridePriority == 0 {
+				rcCtx.OverridePriority = uint64(priority)
+			}
 
-		if val := ctx.Value(util.RUDetailsCtxKey); val != nil {
-			ruDetails = val.(*util.RUDetails)
-			ruDetails.Update(consumption, waitDuration)
+			if val := ctx.Value(util.RUDetailsCtxKey); val != nil {
+				ruDetails = val.(*util.RUDetails)
+				ruDetails.Update(consumption, waitDuration)
+			}
+		} else {
+			rcCtx := req.GetResourceControlContext()
+			if skipPenalty != nil {
+				rcCtx.Penalty = skipPenalty
+			}
+			if rcCtx.OverridePriority == 0 && skipPriority != 0 {
+				rcCtx.OverridePriority = skipPriority
+			}
+			if val := ctx.Value(util.RUDetailsCtxKey); val != nil {
+				ruDetails = val.(*util.RUDetails)
+			}
 		}
 	}
 
@@ -93,25 +117,36 @@ func (r interceptedClient) SendRequestAsync(ctx context.Context, addr string, re
 	// requests/responses shall wait for the tokens, thus it's ok to call OnRequestWait/OnResponseWait synchronously.
 	resourceGroupName, resourceControlInterceptor, reqInfo := getResourceControlInfo(ctx, req)
 	if resourceControlInterceptor != nil {
-		consumption, penalty, waitDuration, priority, err := resourceControlInterceptor.OnRequestWait(ctx, resourceGroupName, reqInfo)
-		if err != nil {
-			cb.Invoke(nil, err)
-			return
-		}
-		rcCtx := req.GetResourceControlContext()
-		rcCtx.Penalty = penalty
-		// override request priority with resource group priority if it's not set.
-		// Get the priority at tikv side has some performance issue, so we pass it
-		// at client side. See: https://github.com/tikv/tikv/issues/15994 for more details.
-		if rcCtx.OverridePriority == 0 {
-			rcCtx.OverridePriority = uint64(priority)
-		}
-
 		var ruDetails *util.RUDetails
-
-		if val := ctx.Value(util.RUDetailsCtxKey); val != nil {
-			ruDetails = val.(*util.RUDetails)
-			ruDetails.Update(consumption, waitDuration)
+		if skipPenalty, skipPriority, skipped := consumeSkipOnceRequestWaitRC(ctx); !skipped {
+			consumption, penalty, waitDuration, priority, err := resourceControlInterceptor.OnRequestWait(ctx, resourceGroupName, reqInfo)
+			if err != nil {
+				cb.Invoke(nil, err)
+				return
+			}
+			rcCtx := req.GetResourceControlContext()
+			rcCtx.Penalty = penalty
+			// override request priority with resource group priority if it's not set.
+			// Get the priority at tikv side has some performance issue, so we pass it
+			// at client side. See: https://github.com/tikv/tikv/issues/15994 for more details.
+			if rcCtx.OverridePriority == 0 {
+				rcCtx.OverridePriority = uint64(priority)
+			}
+			if val := ctx.Value(util.RUDetailsCtxKey); val != nil {
+				ruDetails = val.(*util.RUDetails)
+				ruDetails.Update(consumption, waitDuration)
+			}
+		} else {
+			rcCtx := req.GetResourceControlContext()
+			if skipPenalty != nil {
+				rcCtx.Penalty = skipPenalty
+			}
+			if rcCtx.OverridePriority == 0 && skipPriority != 0 {
+				rcCtx.OverridePriority = skipPriority
+			}
+			if val := ctx.Value(util.RUDetailsCtxKey); val != nil {
+				ruDetails = val.(*util.RUDetails)
+			}
 		}
 
 		cb.Inject(func(resp *tikvrpc.Response, err error) (*tikvrpc.Response, error) {
@@ -183,6 +218,220 @@ func GetResourceControlInfo(ctx context.Context, req *tikvrpc.Request) (
 	*resourcecontrol.RequestInfo,
 ) {
 	return getResourceControlInfo(ctx, req)
+}
+
+type skipOnceRequestWaitRCKey struct{}
+
+type skipOnceRequestWaitRC struct {
+	pending  atomic.Bool
+	penalty  *rmpb.Consumption
+	priority uint64
+}
+
+// LocalDirectFallbackRC carries the pre-charged penalty and override priority
+// returned by BeginLocalDirect*RC so the immediate fallback RPC preserves them
+// when skipping its duplicate OnRequestWait call.
+type LocalDirectFallbackRC struct {
+	Active   bool
+	Penalty  *rmpb.Consumption
+	Priority uint64
+}
+
+// WithSkipOnceRequestWaitRC marks ctx so the immediate next fallback RPC skips
+// OnRequestWait (already accounted by BeginLocalDirect*RC) while applying the
+// pre-charged penalty/override priority and running OnResponseWait normally.
+func WithSkipOnceRequestWaitRC(ctx context.Context, fb LocalDirectFallbackRC) context.Context {
+	s := &skipOnceRequestWaitRC{
+		penalty:  fb.Penalty,
+		priority: fb.Priority,
+	}
+	s.pending.Store(true)
+	return context.WithValue(ctx, skipOnceRequestWaitRCKey{}, s)
+}
+
+func consumeSkipOnceRequestWaitRC(ctx context.Context) (*rmpb.Consumption, uint64, bool) {
+	s, ok := ctx.Value(skipOnceRequestWaitRCKey{}).(*skipOnceRequestWaitRC)
+	if ok && s != nil && s.pending.CompareAndSwap(true, false) {
+		return s.penalty, s.priority, true
+	}
+	return nil, 0, false
+}
+
+// LocalDirectGetRCState holds resource-control state across a direct local
+// point Get or 1PC Prewrite call without allocating protobuf wrappers.
+type LocalDirectGetRCState struct {
+	groupName    string
+	interceptor  resourceControlClient.ResourceGroupKVInterceptor
+	reqInfo      resourcecontrol.RequestInfo
+	respInfo     resourcecontrol.ResponseInfo
+	ruDetails    *util.RUDetails
+	penalty      *rmpb.Consumption
+	priority     uint64
+	hasRUDetails bool
+}
+
+// FallbackRC returns the pre-charged fallback metadata if BeginLocalDirect*RC
+// ran OnRequestWait.
+func (s *LocalDirectGetRCState) FallbackRC() LocalDirectFallbackRC {
+	if s.interceptor == nil {
+		return LocalDirectFallbackRC{}
+	}
+	return LocalDirectFallbackRC{
+		Active:   true,
+		Penalty:  s.penalty,
+		Priority: s.priority,
+	}
+}
+
+// Active reports whether BeginLocalDirect*RC already charged pre-request RC.
+func (s *LocalDirectGetRCState) Active() bool {
+	return s.interceptor != nil
+}
+
+// RUDetails returns the RUDetails cached during BeginLocalDirectGetRC and
+// whether the context lookup was already performed.
+func (s *LocalDirectGetRCState) RUDetails() (*util.RUDetails, bool) {
+	return s.ruDetails, s.hasRUDetails
+}
+
+// BeginLocalDirectGetRC applies resource-control pre-request accounting and
+// populates penalty/override-priority fields on req.
+func BeginLocalDirectGetRC(ctx context.Context, req *LocalDirectGetReq, accessLocation kv.AccessLocationType, state *LocalDirectGetRCState) error {
+	if len(req.ResourceGroupName) == 0 {
+		return nil
+	}
+	sw, _ := ResourceControlSwitch.Load().(bool)
+	if !sw {
+		return nil
+	}
+	rcInterceptor := ResourceControlInterceptor.Load()
+	if rcInterceptor == nil {
+		return nil
+	}
+	rc := *rcInterceptor
+	resourcecontrol.InitDirectReadRequestInfo(&state.reqInfo, req.PeerStoreID, uint64(len(req.Key)), req.RequestSource, accessLocation)
+	if state.reqInfo.Bypass() {
+		return nil
+	}
+	if rc.IsBackgroundRequest(ctx, req.ResourceGroupName, req.RequestSource) {
+		return nil
+	}
+	consumption, penalty, waitDuration, priority, err := rc.OnRequestWait(ctx, req.ResourceGroupName, &state.reqInfo)
+	if err != nil {
+		return err
+	}
+	if penalty != nil {
+		req.PenaltyTotalCpuTimeMs = penalty.TotalCpuTimeMs
+		req.PenaltyWriteBytes = penalty.WriteBytes
+	}
+	if req.OverridePriority == 0 {
+		req.OverridePriority = uint64(priority)
+	}
+	state.groupName = req.ResourceGroupName
+	state.interceptor = rc
+	state.penalty = penalty
+	state.priority = uint64(priority)
+	state.hasRUDetails = true
+	if val := ctx.Value(util.RUDetailsCtxKey); val != nil {
+		state.ruDetails = val.(*util.RUDetails)
+		state.ruDetails.Update(consumption, waitDuration)
+	}
+	return nil
+}
+
+// EndLocalDirectGetRC applies resource-control post-response accounting for a
+// direct local point Get call.
+func EndLocalDirectGetRC(ctx context.Context, state *LocalDirectGetRCState, resp *LocalDirectGetResp) error {
+	if state.interceptor == nil || resp == nil {
+		return nil
+	}
+	state.respInfo = resourcecontrol.ResponseInfo{}
+	resourcecontrol.InitDirectResponseInfo(
+		&state.respInfo,
+		resp.ProcessedVersionsSize,
+		time.Duration(resp.ProcessWallTimeNs),
+		uint64(len(resp.Value)),
+	)
+	consumption, waitDuration, err := state.interceptor.OnResponseWait(ctx, state.groupName, &state.reqInfo, &state.respInfo)
+	if err != nil {
+		return err
+	}
+	if state.ruDetails != nil {
+		state.ruDetails.Update(consumption, waitDuration)
+	}
+	return nil
+}
+
+// BeginLocalDirectPrewriteRC applies resource-control pre-request accounting
+// for a direct local 1PC Prewrite call and populates penalty/override-priority
+// fields on req.
+func BeginLocalDirectPrewriteRC(
+	ctx context.Context,
+	req *LocalDirectPrewriteReq,
+	writeBytes, replicaNumber int64,
+	requestSize uint64,
+	accessLocation kv.AccessLocationType,
+	state *LocalDirectGetRCState,
+) error {
+	if len(req.ResourceGroupName) == 0 {
+		return nil
+	}
+	sw, _ := ResourceControlSwitch.Load().(bool)
+	if !sw {
+		return nil
+	}
+	rcInterceptor := ResourceControlInterceptor.Load()
+	if rcInterceptor == nil {
+		return nil
+	}
+	rc := *rcInterceptor
+	resourcecontrol.InitDirectWriteRequestInfo(&state.reqInfo, req.PeerStoreID, writeBytes, replicaNumber, requestSize, req.RequestSource, accessLocation)
+	if state.reqInfo.Bypass() {
+		return nil
+	}
+	if rc.IsBackgroundRequest(ctx, req.ResourceGroupName, req.RequestSource) {
+		return nil
+	}
+	consumption, penalty, waitDuration, priority, err := rc.OnRequestWait(ctx, req.ResourceGroupName, &state.reqInfo)
+	if err != nil {
+		return err
+	}
+	if penalty != nil {
+		req.PenaltyTotalCpuTimeMs = penalty.TotalCpuTimeMs
+		req.PenaltyWriteBytes = penalty.WriteBytes
+	}
+	if req.OverridePriority == 0 {
+		req.OverridePriority = uint64(priority)
+	}
+	state.groupName = req.ResourceGroupName
+	state.interceptor = rc
+	state.penalty = penalty
+	state.priority = uint64(priority)
+	state.hasRUDetails = true
+	if val := ctx.Value(util.RUDetailsCtxKey); val != nil {
+		state.ruDetails = val.(*util.RUDetails)
+		state.ruDetails.Update(consumption, waitDuration)
+	}
+	return nil
+}
+
+// EndLocalDirectPrewriteRC applies resource-control post-response accounting
+// for a direct local 1PC Prewrite call, matching resourcecontrol.MakeResponseInfo
+// (which returns an empty ResponseInfo for PrewriteResponse).
+func EndLocalDirectPrewriteRC(ctx context.Context, state *LocalDirectGetRCState, resp *LocalDirectPrewriteResp) error {
+	if state.interceptor == nil || resp == nil {
+		return nil
+	}
+	state.respInfo = resourcecontrol.ResponseInfo{}
+	resourcecontrol.InitDirectResponseInfo(&state.respInfo, 0, 0, 0)
+	consumption, waitDuration, err := state.interceptor.OnResponseWait(ctx, state.groupName, &state.reqInfo, &state.respInfo)
+	if err != nil {
+		return err
+	}
+	if state.ruDetails != nil {
+		state.ruDetails.Update(consumption, waitDuration)
+	}
+	return nil
 }
 
 // buildResourceControlInterceptor builds a resource control interceptor with

@@ -82,6 +82,47 @@ func ShouldBypass(req *tikvrpc.Request) bool {
 	return shouldBypass(req)
 }
 
+// ShouldBypassSource reports whether a non-coprocessor request with the given
+// requestSource bypasses resource control accounting.
+func ShouldBypassSource(requestSource string) bool {
+	if len(requestSource) == 0 {
+		return false
+	}
+	return strings.Contains(requestSource, util.InternalRequestPrefix+util.InternalTxnOthers)
+}
+
+// InitDirectReadRequestInfo populates info for a direct local point Get.
+func InitDirectReadRequestInfo(info *RequestInfo, storeID, requestSize uint64, requestSource string, accessLocation kv.AccessLocationType) {
+	*info = RequestInfo{
+		writeBytes:  -1,
+		storeID:     storeID,
+		requestSize: requestSize,
+		accessType:  toPDAccessLocationType(accessLocation),
+		bypass:      ShouldBypassSource(requestSource),
+	}
+}
+
+// InitDirectWriteRequestInfo populates info for a direct local 1PC Prewrite.
+func InitDirectWriteRequestInfo(info *RequestInfo, storeID uint64, writeBytes, replicaNumber int64, requestSize uint64, requestSource string, accessLocation kv.AccessLocationType) {
+	*info = RequestInfo{
+		writeBytes:    writeBytes,
+		storeID:       storeID,
+		replicaNumber: replicaNumber,
+		requestSize:   requestSize,
+		accessType:    toPDAccessLocationType(accessLocation),
+		bypass:        ShouldBypassSource(requestSource),
+	}
+}
+
+// InitDirectResponseInfo populates info for a direct local point Get response.
+func InitDirectResponseInfo(info *ResponseInfo, readBytes uint64, kvCPU time.Duration, respSize uint64) {
+	*info = ResponseInfo{
+		readBytes: readBytes,
+		kvCPU:     kvCPU,
+		respSize:  respSize,
+	}
+}
+
 func shouldBypass(req *tikvrpc.Request) bool {
 	if req == nil {
 		return false

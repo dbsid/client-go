@@ -58,12 +58,14 @@ import (
 	"github.com/tikv/client-go/v2/internal/client"
 	"github.com/tikv/client-go/v2/internal/locate"
 	"github.com/tikv/client-go/v2/internal/logutil"
+	"github.com/tikv/client-go/v2/internal/resourcecontrol"
 	"github.com/tikv/client-go/v2/internal/unionstore"
 	"github.com/tikv/client-go/v2/kv"
 	"github.com/tikv/client-go/v2/metrics"
 	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/tikvrpc"
 	"github.com/tikv/client-go/v2/tikvrpc/interceptor"
+	"github.com/tikv/client-go/v2/trace"
 	"github.com/tikv/client-go/v2/txnkv/txnlock"
 	"github.com/tikv/client-go/v2/txnkv/txnutil"
 	"github.com/tikv/client-go/v2/util"
@@ -161,9 +163,10 @@ type KVSnapshot struct {
 		// resourceGroupName is used to bind the request to specified resource group.
 		resourceGroupName string
 	}
-	sampleStep uint32
+	sampleStep          uint32
 	*util.RequestSource
-	isPipelined bool
+	inlineRequestSource util.RequestSource
+	isPipelined         bool
 }
 
 // NewTiKVSnapshot creates a snapshot of an TiKV store.
@@ -173,18 +176,38 @@ func NewTiKVSnapshot(store kvstore, ts uint64, replicaReadSeed uint32) *KVSnapsh
 		err := errors.Errorf("try to get snapshot with a large ts %d", ts)
 		panic(err)
 	}
-	return &KVSnapshot{
+	snap := &KVSnapshot{
 		store:           store,
 		version:         ts,
 		scanBatchSize:   DefaultScanBatchSize,
 		priority:        txnutil.PriorityNormal,
 		vars:            kv.DefaultVars,
 		replicaReadSeed: replicaReadSeed,
-		RequestSource:   &util.RequestSource{},
 	}
+	snap.RequestSource = &snap.inlineRequestSource
+	return snap
 }
 
 const batchGetMaxBackoff = 20000
+
+type localDirectGetScratch struct {
+	req     client.LocalDirectGetReq
+	resp    client.LocalDirectGetResp
+	rcState client.LocalDirectGetRCState
+}
+
+var localDirectGetScratchPool = sync.Pool{
+	New: func() any {
+		return new(localDirectGetScratch)
+	},
+}
+
+func releaseLocalDirectGetScratch(sc *localDirectGetScratch) {
+	sc.req = client.LocalDirectGetReq{}
+	sc.resp = client.LocalDirectGetResp{}
+	sc.rcState = client.LocalDirectGetRCState{}
+	localDirectGetScratchPool.Put(sc)
+}
 
 // SetSnapshotTS resets the timestamp for reads.
 func (s *KVSnapshot) SetSnapshotTS(ts uint64) {
@@ -735,6 +758,17 @@ const getMaxBackoff = 20000
 
 // Get gets the value for key k from snapshot.
 func (s *KVSnapshot) Get(ctx context.Context, k []byte, options ...kv.GetOption) (entry kv.ValueEntry, err error) {
+	return s.getWithBuf(ctx, k, nil, options...)
+}
+
+// GetInto behaves like Get, but when the snapshot version is math.MaxUint64
+// (no snapshot cache retention) and the direct local fast path handles the
+// request, it copies the value into dst if cap(dst) is sufficient.
+func (s *KVSnapshot) GetInto(ctx context.Context, k []byte, dst []byte, options ...kv.GetOption) (entry kv.ValueEntry, err error) {
+	return s.getWithBuf(ctx, k, dst, options...)
+}
+
+func (s *KVSnapshot) getWithBuf(ctx context.Context, k []byte, dst []byte, options ...kv.GetOption) (entry kv.ValueEntry, err error) {
 	var opt kv.GetOptions
 	if len(options) > 0 {
 		opt.Apply(options)
@@ -779,6 +813,31 @@ func (s *KVSnapshot) Get(ctx context.Context, k []byte, options ...kv.GetOption)
 			panic("cache miss")
 		}
 	}
+	// Fast zero-protobuf direct local path for cached local leader regions:
+	// bypasses valueCtx, Backoffer, ClientHelper, RegionRequestSender,
+	// sendReqState, networkCollector, and GetRequest/GetResponse allocations.
+	directEntry, handled, fallbackRC, directErr := s.tryLocalGetDirectLocked(ctx, k, opt, dst)
+	if handled {
+		if directErr != nil {
+			return kv.ValueEntry{}, directErr
+		}
+		if err = s.store.CheckVisibility(s.version); err != nil {
+			return kv.ValueEntry{}, err
+		}
+		if s.version != math.MaxUint64 {
+			s.UpdateSnapshotCache([][]byte{k}, map[string]kv.ValueEntry{string(k): directEntry})
+		}
+		if directEntry.IsValueEmpty() {
+			return kv.ValueEntry{}, tikverr.ErrNotExist
+		}
+		if err = s.checkCommitTSRequired(returnCommitTS, BatchGetSnapshotTier, k, directEntry.CommitTS); err != nil {
+			return kv.ValueEntry{}, err
+		}
+		return directEntry, nil
+	}
+	if fallbackRC.Active {
+		ctx = client.WithSkipOnceRequestWaitRC(ctx, fallbackRC)
+	}
 	ctx = context.WithValue(ctx, retry.TxnStartKey, s.version)
 	if ctx.Value(util.RequestSourceKey) == nil {
 		ctx = context.WithValue(ctx, util.RequestSourceKey, *s.RequestSource)
@@ -800,8 +859,10 @@ func (s *KVSnapshot) Get(ctx context.Context, k []byte, options ...kv.GetOption)
 	if err != nil {
 		return kv.ValueEntry{}, err
 	}
-	// Update the cache.
-	s.UpdateSnapshotCache([][]byte{k}, map[string]kv.ValueEntry{string(k): entry})
+	// Update the cache (skip allocating slice/map when MaxUint64 disables cache).
+	if s.version != math.MaxUint64 {
+		s.UpdateSnapshotCache([][]byte{k}, map[string]kv.ValueEntry{string(k): entry})
+	}
 	if entry.IsValueEmpty() {
 		return kv.ValueEntry{}, tikverr.ErrNotExist
 	}
@@ -810,6 +871,205 @@ func (s *KVSnapshot) Get(ctx context.Context, k []byte, options ...kv.GetOption)
 		return kv.ValueEntry{}, err
 	}
 	return entry, nil
+}
+
+type noTracingSpanContext interface {
+	HasNoTracingSpan() bool
+}
+
+// tryLocalGetDirectLocked attempts a zero-allocation direct local point Get.
+// Called with s.mu.RLock held. Releases s.mu.RUnlock ONLY when handled == true;
+// when handled == false, s.mu.RLock remains held for the caller's fallback path
+// and fallbackRC carries any pre-charged BeginLocalDirectGetRC state.
+func (s *KVSnapshot) tryLocalGetDirectLocked(ctx context.Context, k []byte, opt kv.GetOptions, dst []byte) (kv.ValueEntry, bool, client.LocalDirectFallbackRC, error) {
+	unlocked := false
+	defer func() {
+		if r := recover(); r != nil {
+			if !unlocked {
+				s.mu.RUnlock()
+			}
+			panic(r)
+		}
+	}()
+
+	ls := client.ResolveDirectLocalStore(s.store.GetTiKVClient())
+	if ls == nil {
+		return kv.ValueEntry{}, false, client.LocalDirectFallbackRC{}, nil
+	}
+	directStore, ok := ls.(client.LocalDirectGetStore)
+	if !ok {
+		return kv.ValueEntry{}, false, client.LocalDirectFallbackRC{}, nil
+	}
+	rc := s.store.GetRegionCache()
+	if rc == nil {
+		return kv.ValueEntry{}, false, client.LocalDirectFallbackRC{}, nil
+	}
+	// Note: s.mu.resourceGroupTagger is intentionally NOT rejected here because TiDB
+	// unconditionally attaches a ResourceGroupTagger on every PointGet even when TopSQL
+	// is disabled; TiKV's build_fast_pb_context rejects the direct fast path whenever
+	// resource_metering::has_active_data_sinks() is true, falling back cleanly.
+	if config.NextGen ||
+		kv.StoreLimit.Load() > 0 ||
+		rc.GetAPIVersion() != kvrpcpb.APIVersion_V1 ||
+		s.mu.isStaleness ||
+		s.mu.replicaRead.IsFollowerRead() ||
+		len(s.mu.matchStoreLabels) > 0 ||
+		s.mu.interceptor != nil ||
+		len(s.mu.resourceGroupTag) != 0 {
+		return kv.ValueEntry{}, false, client.LocalDirectFallbackRC{}, nil
+	}
+	if !s.committedLocks.IsEmpty() {
+		return kv.ValueEntry{}, false, client.LocalDirectFallbackRC{}, nil
+	}
+	if ctx.Value(locate.RPCCancellerCtxKey{}) != nil ||
+		interceptor.GetRPCInterceptorFromCtx(ctx) != nil ||
+		util.TraceExecDetailsEnabled(ctx) ||
+		trace.IsCategoryEnabled(trace.CategoryKVRequest) {
+		return kv.ValueEntry{}, false, client.LocalDirectFallbackRC{}, nil
+	}
+	if fast, ok := ctx.(noTracingSpanContext); !ok || !fast.HasNoTracingSpan() {
+		if span := opentracing.SpanFromContext(ctx); span != nil && span.Tracer() != nil {
+			return kv.ValueEntry{}, false, client.LocalDirectFallbackRC{}, nil
+		}
+	}
+	if s.vars != nil && ((s.vars.Killed != nil && atomic.LoadUint32(s.vars.Killed) != 0) || s.vars.KillSignalHandler != nil) {
+		return kv.ValueEntry{}, false, client.LocalDirectFallbackRC{}, nil
+	}
+	sc := localDirectGetScratchPool.Get().(*localDirectGetScratch)
+	defer releaseLocalDirectGetScratch(sc)
+	dReq := &sc.req
+	nLocks, fit := s.resolvedLocks.CopyInto(dReq.ResolvedLocks[:])
+	if !fit {
+		return kv.ValueEntry{}, false, client.LocalDirectFallbackRC{}, nil
+	}
+	dReq.ResolvedLocksLen = uint8(nLocks)
+	dReq.ClusterID = rc.ClusterID()
+	dReq.TaskID = s.mu.taskID
+	dReq.Priority = int32(s.priority.ToPB())
+	dReq.IsolationLevel = int32(s.isolationLevel.ToPB())
+	dReq.RequestOrigin = int32(tikvrpc.GetDefaultRequestOrigin())
+	dReq.BusyThresholdMs = uint32(s.mu.busyThreshold.Milliseconds())
+	dReq.NotFillCache = s.notFillCache
+	hasStats := s.mu.stats != nil
+	dReq.RecordTimeStat = hasStats
+	dReq.RecordScanStat = hasStats
+	dReq.RequestSource = s.GetRequestSource()
+	dReq.ResourceGroupName = s.mu.resourceGroupName
+	dReq.Key = k
+	dReq.Version = s.version
+	dReq.NeedCommitTS = opt.ReturnCommitTS()
+	txnScope := s.mu.readReplicaScope
+	if txnScope == "" {
+		txnScope = oracle.GlobalTxnScope
+	}
+	timeout := client.ReadTimeoutShort
+	if s.readTimeout > 0 {
+		timeout = s.readTimeout
+	}
+	dReq.MaxExecutionDurationMs = uint64(timeout.Milliseconds())
+	s.mu.RUnlock()
+	unlocked = true
+
+	regionID, confVer, version, peerID, peerStoreID, peerRole, accessLocation, cachedOK := rc.TryGetCachedLocalLeader(k, directStore.IsLocal)
+	if !cachedOK {
+		s.mu.RLock()
+		unlocked = false
+		return kv.ValueEntry{}, false, client.LocalDirectFallbackRC{}, nil
+	}
+	dReq.RegionID = regionID
+	dReq.EpochConfVer = confVer
+	dReq.EpochVersion = version
+	dReq.PeerID = peerID
+	dReq.PeerStoreID = peerStoreID
+	dReq.PeerRole = peerRole
+
+	if s.version != math.MaxUint64 {
+		if orc := s.store.GetOracle(); orc != nil {
+			if err := orc.ValidateReadTS(ctx, s.version, false, &oracle.Option{TxnScope: txnScope}); err != nil {
+				return kv.ValueEntry{}, true, client.LocalDirectFallbackRC{}, err
+			}
+		}
+	}
+
+	rcState := &sc.rcState
+	if err := client.BeginLocalDirectGetRC(ctx, dReq, accessLocation, rcState); err != nil {
+		return kv.ValueEntry{}, true, client.LocalDirectFallbackRC{}, err
+	}
+	start := time.Now()
+	dResp := &sc.resp
+	if s.version == math.MaxUint64 && cap(dst) > 0 {
+		dResp.ValueBuf = dst
+	}
+	handled, err := directStore.CallGetDirectSync(ctx, dReq, dResp)
+	if err != nil {
+		if errors.Is(err, client.ErrLocalStoreUnavailable) {
+			client.RecordLocalDirectCmdFallback(tikvrpc.CmdGet)
+			s.mu.RLock()
+			unlocked = false
+			return kv.ValueEntry{}, false, rcState.FallbackRC(), nil
+		}
+		client.RecordLocalDirectCmdErr(tikvrpc.CmdGet)
+		return kv.ValueEntry{}, true, client.LocalDirectFallbackRC{}, err
+	}
+	if !handled {
+		s.mu.RLock()
+		unlocked = false
+		return kv.ValueEntry{}, false, rcState.FallbackRC(), nil
+	}
+	elapsed := time.Since(start)
+	client.RecordLocalDirectCmdOK(tikvrpc.CmdGet, elapsed)
+	if stmtExec := ctx.Value(util.ExecDetailsKey); stmtExec != nil {
+		if execDetails, ok := stmtExec.(*util.ExecDetails); ok {
+			atomic.AddInt64(&execDetails.WaitKVRespDuration, int64(elapsed))
+		}
+	}
+	if err := client.EndLocalDirectGetRC(ctx, rcState, dResp); err != nil {
+		return kv.ValueEntry{}, true, client.LocalDirectFallbackRC{}, err
+	}
+	found := !dResp.NotFound && len(dResp.Value) > 0
+	if found && !resourcecontrol.ShouldBypassSource(dReq.RequestSource) {
+		ruDetails, lookedUp := rcState.RUDetails()
+		if !lookedUp {
+			ruDetails, _ = ctx.Value(util.RUDetailsCtxKey).(*util.RUDetails)
+		}
+		if ruDetails != nil {
+			var ruv2 kvrpcpb.RUV2
+			ruv2.StorageProcessedKeysGet = 1
+			ruDetails.AddRUV2(&ruv2)
+		}
+	}
+	if hasStats {
+		var (
+			det  kvrpcpb.ExecDetailsV2
+			tdv2 kvrpcpb.TimeDetailV2
+			sd   kvrpcpb.ScanDetailV2
+		)
+		tdv2.ProcessWallTimeNs = dResp.ProcessWallTimeNs
+		tdv2.WaitWallTimeNs = dResp.WaitWallTimeNs
+		tdv2.KvReadWallTimeNs = dResp.TotalRPCWallTimeNs
+		tdv2.TotalRpcWallTimeNs = dResp.TotalRPCWallTimeNs
+		sd.TotalVersions = dResp.TotalVersions
+		sd.ProcessedVersions = dResp.ProcessedVersions
+		sd.ProcessedVersionsSize = dResp.ProcessedVersionsSize
+		sd.GetSnapshotNanos = dResp.GetSnapshotNanos
+		det.TimeDetailV2 = &tdv2
+		det.ScanDetailV2 = &sd
+		s.mu.Lock()
+		if s.mu.stats != nil {
+			if s.mu.stats.rpcStats == nil {
+				s.mu.stats.rpcStats = locate.NewRegionRequestRuntimeStats()
+			}
+			s.mu.stats.rpcStats.RecordRPCRuntimeStats(tikvrpc.CmdGet, elapsed)
+			s.mu.stats.pointResponseExtra.recordResponse(&sd, uint64(len(dResp.Value)))
+			s.mergeExecDetailLocked(&det)
+		}
+		s.mu.Unlock()
+	}
+	metrics.ObserveReadSLI(uint64(len(dResp.Value)), float64(dResp.TotalRPCWallTimeNs)/1e9, float64(dResp.ProcessedVersionsSize))
+	if !found {
+		return kv.ValueEntry{}, true, client.LocalDirectFallbackRC{}, nil
+	}
+	return kv.ValueEntry{Value: dResp.Value, CommitTS: dResp.CommitTS}, true, client.LocalDirectFallbackRC{}, nil
 }
 
 func (s *KVSnapshot) get(ctx context.Context, bo *retry.Backoffer, k []byte, opt kv.GetOptions) (kv.ValueEntry, error) {
