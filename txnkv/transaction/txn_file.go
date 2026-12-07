@@ -1193,6 +1193,7 @@ func (c *twoPhaseCommitter) useTxnFile(ctx context.Context) (bool, error) {
 	}
 	if c.txn.isPessimistic ||
 		c.txn.isPipelined ||
+		c.txn.expectedPrevCommitTS != 0 ||
 		c.hasSharedLocks ||
 		len(conf.TiKVClient.TxnChunkWriterAddr) == 0 ||
 		uint64(c.txn.GetMemBuffer().Size()) < minMutationSize ||
