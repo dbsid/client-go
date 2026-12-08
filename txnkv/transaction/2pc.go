@@ -1822,6 +1822,14 @@ func (c *twoPhaseCommitter) execute(ctx context.Context) (err error) {
 			c.hasTriedOnePC = true
 		}
 	}
+	if c.txn.expectedPrevCommitTS != 0 {
+		if !c.isOnePC() || c.isPessimistic || c.mutations.Len() != 1 ||
+			!bytes.Equal(c.mutations.GetKey(0), c.txn.expectedPrevCommitKey) {
+			return tikverr.NewErrWriteConflictWithArgs(
+				c.startTS, 0, 0, c.txn.expectedPrevCommitKey, kvrpcpb.WriteConflict_Optimistic,
+			)
+		}
+	}
 
 	// if lazy uniqueness check is enabled in TiDB (@@constraint_check_in_place_pessimistic=0), for_update_ts might be
 	// zero for a pessimistic transaction. We set it to the start_ts to force the PrewritePessimistic path in TiKV.
@@ -1899,6 +1907,11 @@ func (c *twoPhaseCommitter) execute(ctx context.Context) (err error) {
 
 	if handled, fallbackRC, directErr := c.tryLocalOnePCPrewriteDirect(ctx, bo); handled {
 		err = directErr
+	} else if c.txn.expectedPrevCommitTS != 0 {
+		// Never fall back to protobuf prewriteMutations which cannot enforce expectedPrevCommitTS.
+		err = tikverr.NewErrWriteConflictWithArgs(
+			c.startTS, 0, 0, c.txn.expectedPrevCommitKey, kvrpcpb.WriteConflict_Optimistic,
+		)
 	} else {
 		if fallbackRC.Active {
 			bo.SetCtx(client.WithSkipOnceRequestWaitRC(bo.GetCtx(), fallbackRC))
@@ -2160,6 +2173,9 @@ func (c *twoPhaseCommitter) tryLocalOnePCPrewriteDirect(ctx context.Context, bo 
 	if n == 0 || n > 4 {
 		return false, client.LocalDirectFallbackRC{}, nil
 	}
+	if c.txn.expectedPrevCommitTS != 0 && n != 1 {
+		return false, client.LocalDirectFallbackRC{}, nil
+	}
 	if span := opentracing.SpanFromContext(ctx); span != nil && span.Tracer() != nil {
 		return false, client.LocalDirectFallbackRC{}, nil
 	}
@@ -2254,6 +2270,7 @@ func (c *twoPhaseCommitter) tryLocalOnePCPrewriteDirect(ctx context.Context, bo 
 	req.TxnSize = uint64(n)
 	req.MinCommitTS = minCommitTS
 	req.MaxCommitTS = c.maxCommitTS
+	req.ExpectedPrevCommitTS = c.txn.expectedPrevCommitTS
 	req.AssertionLevel = int32(c.txn.assertionLevel)
 
 	rcState := &sc.rcState

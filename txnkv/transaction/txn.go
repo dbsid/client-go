@@ -199,6 +199,11 @@ type KVTxn struct {
 	// resourceGroupName is the name of tenant resource group.
 	resourceGroupName string
 
+	// expectedPrevCommitKey and expectedPrevCommitTS, when expectedPrevCommitTS > 0,
+	// enforce speculative-read commit_ts validation during local 1PC prewrite.
+	expectedPrevCommitKey []byte
+	expectedPrevCommitTS  uint64
+
 	aggressiveLockingContext *aggressiveLockingContext
 	aggressiveLockingDirty   atomic.Bool
 
@@ -509,6 +514,13 @@ func (txn *KVTxn) SetEnableAsyncCommit(b bool) {
 // 1PC does not work if the keys to update in the current txn are in multiple regions.
 func (txn *KVTxn) SetEnable1PC(b bool) {
 	txn.enable1PC = b
+}
+
+// SetExpectedPrevCommitTS sets an optional previous Put commit_ts constraint
+// on key for single-key local 1PC prewrite.
+func (txn *KVTxn) SetExpectedPrevCommitTS(key []byte, commitTS uint64) {
+	txn.expectedPrevCommitKey = bytes.Clone(key)
+	txn.expectedPrevCommitTS = commitTS
 }
 
 // SetCausalConsistency indicates if the transaction does not need to
@@ -891,6 +903,11 @@ func (txn *KVTxn) Commit(ctx context.Context) error {
 		err = committer.initKeysAndMutations(ctx)
 		initRegion.End()
 	} else if !txn.GetMemBuffer().Dirty() {
+		if txn.expectedPrevCommitTS != 0 {
+			return tikverr.NewErrWriteConflictWithArgs(
+				txn.startTS, 0, 0, txn.expectedPrevCommitKey, kvrpcpb.WriteConflict_Optimistic,
+			)
+		}
 		return nil
 	}
 	if err != nil {
@@ -898,6 +915,15 @@ func (txn *KVTxn) Commit(ctx context.Context) error {
 			txn.asyncPessimisticRollback(ctx, committer.mutations.GetKeys(), txn.committer.forUpdateTS)
 		}
 		return err
+	}
+	if txn.expectedPrevCommitTS != 0 {
+		if txn.isPipelined || txn.isPessimistic || committer.hasSharedLocks ||
+			!committer.checkOnePC() || committer.mutations.Len() != 1 ||
+			!bytes.Equal(committer.mutations.GetKey(0), txn.expectedPrevCommitKey) {
+			return tikverr.NewErrWriteConflictWithArgs(
+				txn.startTS, 0, 0, txn.expectedPrevCommitKey, kvrpcpb.WriteConflict_Optimistic,
+			)
+		}
 	}
 	if !txn.isPipelined && committer.mutations.Len() == 0 {
 		return nil
