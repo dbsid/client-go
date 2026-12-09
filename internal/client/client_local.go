@@ -73,9 +73,48 @@ const localFeedbackRetry = 10 * time.Second
 // is due, or at once for an explicit GetHealthFeedback request (as TiKV
 // attaches it to the stream for one). One caller at a time fetches it; the
 // others return at once.
-func (c *RPCClient) maybeLocalHealthFeedback(store LocalStore, cmd tikvrpc.CmdType) {
+func updateMaxInt64(v *atomic.Int64, candidate int64) {
+	for {
+		cur := v.Load()
+		if cur >= candidate {
+			return
+		}
+		if v.CompareAndSwap(cur, candidate) {
+			return
+		}
+	}
+}
+
+func releaseEncodedBatchCmd(req *tikvpb.BatchCommandsRequest_Request) {
+	if req == nil {
+		return
+	}
+	if encoded, _ := req.Cmd.(*encodedBatchCmd); encoded != nil && encoded.data != nil {
+		globalEncodedMsgDataPool.Put(encoded.data)
+		encoded.data = nil
+	}
+}
+
+func (c *RPCClient) maybeLocalHealthFeedback(store LocalStore, cmd tikvrpc.CmdType, resp *tikvrpc.Response) {
+	if c.option == nil {
+		return
+	}
+	h := c.eventListener.Load()
+	if h == nil {
+		return
+	}
+	// For an explicit GetHealthFeedback request, deliver the feedback already
+	// attached to the response instead of making a second FFI call.
+	if cmd == tikvrpc.CmdGetHealthFeedback && resp != nil {
+		if fbResp, ok := resp.Resp.(*kvrpcpb.GetHealthFeedbackResponse); ok {
+			if fb := fbResp.GetHealthFeedback(); fb != nil {
+				(*h).OnHealthFeedback(fb)
+				return
+			}
+		}
+	}
 	r, ok := store.(LocalHealthReporter)
-	if !ok || c.option == nil {
+	if !ok {
 		return
 	}
 	at := &c.option.localFeedbackAt
@@ -90,11 +129,9 @@ func (c *RPCClient) maybeLocalHealthFeedback(store LocalStore, cmd tikvrpc.CmdTy
 		return
 	}
 	if interval > 0 {
-		at.Store(now + int64(interval))
+		updateMaxInt64(at, now+int64(interval))
 	}
-	if h := c.eventListener.Load(); h != nil {
-		(*h).OnHealthFeedback(feedback)
-	}
+	(*h).OnHealthFeedback(feedback)
 }
 
 type localStoreHolder struct {
@@ -221,6 +258,9 @@ func (c *RPCClient) sendRequestLocal(
 	if store == nil {
 		return nil, false, nil
 	}
+	if c.closed.Load() {
+		return nil, true, errors.Errorf("rpcClient is closed")
+	}
 	batchReq := req.ToBatchCommandsRequest()
 	if batchReq == nil {
 		return nil, false, nil
@@ -229,9 +269,14 @@ func (c *RPCClient) sendRequestLocal(
 	defer trace.StartRegion(ctx, req.Type.String()).End()
 	resp, fallback, err := sendLocalRequest(ctx, store, batchReq, req.Type, timeout)
 	if fallback {
+		// RPCClient.sendRequest builds a fresh BatchCommandsRequest for gRPC,
+		// so return our pooled encoding buffer before falling back.
+		releaseEncodedBatchCmd(batchReq)
 		return nil, false, nil
 	}
-	c.maybeLocalHealthFeedback(store, req.Type)
+	if err == nil {
+		c.maybeLocalHealthFeedback(store, req.Type, resp)
+	}
 	if resp != nil && !resourcecontrol.MakeRequestInfo(req).Bypass() {
 		collectRUV2FromExecDetails(ctx, resp.GetExecDetailsV2())
 	}
@@ -262,7 +307,24 @@ func (c *RPCClient) sendRequestAsyncLocal(
 	if store == nil {
 		return false
 	}
+	finishTrace := func() {
+		if spanRPC != nil {
+			spanRPC.Finish()
+		}
+		regionRPC.End()
+	}
+	if c.closed.Load() {
+		finishTrace()
+		cb.Invoke(nil, errors.Errorf("rpcClient is closed"))
+		return true
+	}
+	if err := ctx.Err(); err != nil {
+		finishTrace()
+		cb.Invoke(nil, err)
+		return true
+	}
 	if err := encodeRequestCmd(batchReq); err != nil {
+		finishTrace()
 		cb.Invoke(nil, err)
 		return true
 	}
@@ -274,10 +336,21 @@ func (c *RPCClient) sendRequestAsyncLocal(
 		pri:           req.GetResourceControlContext().GetOverridePriority(),
 		reqArriveAt:   time.Now(),
 	}
-	var stop func() bool
+	var (
+		done            atomic.Bool
+		stopFn          atomic.Pointer[func() bool]
+		fallbackPool    atomic.Pointer[connPool]
+		fallbackMetrics atomic.Pointer[storeMetrics]
+	)
 	entry.cb.Inject(func(resp *tikvrpc.Response, err error) (*tikvrpc.Response, error) {
-		if stop != nil {
-			stop()
+		done.Store(true)
+		if s := stopFn.Load(); s != nil {
+			(*s)()
+		}
+		if sm := fallbackMetrics.Load(); sm != nil {
+			elapsed := time.Since(entry.reqArriveAt)
+			observeBatchRequestCompletion(entry, err)
+			sm.updateRPCMetrics(req, resp, elapsed)
 		}
 		if resp != nil && !resourcecontrol.MakeRequestInfo(req).Bypass() {
 			collectRUV2FromExecDetails(ctx, resp.GetExecDetailsV2())
@@ -294,19 +367,29 @@ func (c *RPCClient) sendRequestAsyncLocal(
 		if useCodec && err == nil {
 			resp, err = c.option.codec.DecodeResponse(req, resp)
 		}
+		if pool := fallbackPool.Load(); pool != nil {
+			err = WrapErrConn(err, pool)
+		}
 		return resp, err
 	})
-	stop = context.AfterFunc(ctx, func() {
-		entry.error(ctx.Err())
+	stop := context.AfterFunc(ctx, func() {
 		atomic.StoreInt32(&entry.canceled, 1)
+		entry.error(ctx.Err())
 	})
+	stopFn.Store(&stop)
+	if done.Load() {
+		stop()
+	}
 	go func() {
 		resp, fallback, err := callLocal(entry.ctx, store, entry.req, req.Type, 0)
 		if fallback {
-			c.queueBatchEntry(addr, entry)
+			if entry.isCanceled() {
+				releaseEncodedBatchCmd(entry.req)
+				return
+			}
+			c.queueBatchEntry(addr, req.Context.GetPeer().GetStoreId(), entry, &fallbackPool, &fallbackMetrics)
 			return
 		}
-		c.maybeLocalHealthFeedback(store, req.Type)
 		if entry.isCanceled() {
 			return
 		}
@@ -314,23 +397,42 @@ func (c *RPCClient) sendRequestAsyncLocal(
 			entry.error(err)
 			return
 		}
-		entry.response(resp)
+		rpcResp, decodeErr := tikvrpc.FromBatchCommandsResponse(resp)
+		if decodeErr != nil {
+			entry.error(decodeErr)
+			return
+		}
+		c.maybeLocalHealthFeedback(store, req.Type, rpcResp)
+		entry.cb.Schedule(rpcResp, nil)
 	}()
 	return true
 }
 
 // queueBatchEntry sends an encoded entry through the gRPC batch connection
 // to addr.
-func (c *RPCClient) queueBatchEntry(addr string, entry *batchCommandsEntry) {
+func (c *RPCClient) queueBatchEntry(
+	addr string,
+	storeID uint64,
+	entry *batchCommandsEntry,
+	fallbackPool *atomic.Pointer[connPool],
+	smPtr *atomic.Pointer[storeMetrics],
+) {
 	connPool, err := c.getConnPool(addr, true)
 	if err != nil {
+		releaseEncodedBatchCmd(entry.req)
 		entry.error(err)
 		return
 	}
+	sm := connPool.getStoreMetrics(storeID)
+	entry.batchRequestMetrics = sm.batchReqStage
+	smPtr.Store(sm)
+	fallbackPool.Store(connPool)
 	select {
 	case connPool.batchConn.batchCommandsCh <- entry:
 	case <-entry.ctx.Done():
+		releaseEncodedBatchCmd(entry.req)
 	case <-connPool.batchConn.closed:
+		releaseEncodedBatchCmd(entry.req)
 		entry.error(errors.New("batchConn closed"))
 	}
 }

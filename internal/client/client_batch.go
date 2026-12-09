@@ -210,12 +210,12 @@ func (b *batchCommandsEntry) response(resp *tikvpb.BatchCommandsResponse_Respons
 }
 
 func (b *batchCommandsEntry) error(err error) {
-	b.err = err
 	if b.async() {
 		b.cb.Schedule(nil, err)
-	} else {
-		close(b.res)
+		return
 	}
+	b.err = err
+	close(b.res)
 }
 
 type batchRequestStage string
