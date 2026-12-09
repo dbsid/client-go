@@ -36,6 +36,7 @@ package locate
 
 import (
 	"bytes"
+	"sync"
 	"time"
 
 	"github.com/google/btree"
@@ -65,9 +66,18 @@ func (s *SortedRegions) ReplaceOrInsert(cachedRegion *Region) *Region {
 	return nil
 }
 
+var btreeSearchItemPool = sync.Pool{
+	New: func() any {
+		return new(btreeItem)
+	},
+}
+
 // SearchByKey returns the region which contains the key. Note that the region might be expired and it's caller's duty to check the region TTL.
 func (s *SortedRegions) SearchByKey(key []byte, isEndKey bool) (r *Region) {
-	s.b.DescendLessOrEqual(newBtreeSearchItem(key), func(item *btreeItem) bool {
+	pivot := btreeSearchItemPool.Get().(*btreeItem)
+	pivot.key = key
+	pivot.cachedRegion = nil
+	s.b.DescendLessOrEqual(pivot, func(item *btreeItem) bool {
 		region := item.cachedRegion
 		if isEndKey && bytes.Equal(region.StartKey(), key) {
 			return true // iterate next item
@@ -77,6 +87,8 @@ func (s *SortedRegions) SearchByKey(key []byte, isEndKey bool) (r *Region) {
 		}
 		return false
 	})
+	pivot.key = nil
+	btreeSearchItemPool.Put(pivot)
 	return
 }
 

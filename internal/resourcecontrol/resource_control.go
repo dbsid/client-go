@@ -76,8 +76,61 @@ func toPDAccessLocationType(accessType kv.AccessLocationType) controller.AccessL
 // ref: https://github.com/pingcap/tidb/blob/ee4eac2ccb83e1ea653b8131d9a43495019cb5ac/pkg/kv/kv.go#L340
 const reqTypeAnalyze = 104
 
+// ShouldBypass reports whether req bypasses resource control accounting
+// without constructing a full RequestInfo or computing request sizes.
+func ShouldBypass(req *tikvrpc.Request) bool {
+	return shouldBypass(req)
+}
+
+// ShouldBypassSource reports whether a non-coprocessor request with the given
+// requestSource bypasses resource control accounting.
+func ShouldBypassSource(requestSource string) bool {
+	if len(requestSource) == 0 {
+		return false
+	}
+	return strings.Contains(requestSource, util.InternalRequestPrefix+util.InternalTxnOthers)
+}
+
+// InitDirectReadRequestInfo populates info for a direct local point Get.
+func InitDirectReadRequestInfo(info *RequestInfo, storeID, requestSize uint64, requestSource string, accessLocation kv.AccessLocationType) {
+	*info = RequestInfo{
+		writeBytes:  -1,
+		storeID:     storeID,
+		requestSize: requestSize,
+		accessType:  toPDAccessLocationType(accessLocation),
+		bypass:      ShouldBypassSource(requestSource),
+	}
+}
+
+// InitDirectWriteRequestInfo populates info for a direct local 1PC Prewrite.
+func InitDirectWriteRequestInfo(info *RequestInfo, storeID uint64, writeBytes, replicaNumber int64, requestSize uint64, requestSource string, accessLocation kv.AccessLocationType) {
+	*info = RequestInfo{
+		writeBytes:    writeBytes,
+		storeID:       storeID,
+		replicaNumber: replicaNumber,
+		requestSize:   requestSize,
+		accessType:    toPDAccessLocationType(accessLocation),
+		bypass:        ShouldBypassSource(requestSource),
+	}
+}
+
+// InitDirectResponseInfo populates info for a direct local point Get response.
+func InitDirectResponseInfo(info *ResponseInfo, readBytes uint64, kvCPU time.Duration, respSize uint64) {
+	*info = ResponseInfo{
+		readBytes: readBytes,
+		kvCPU:     kvCPU,
+		respSize:  respSize,
+	}
+}
+
 func shouldBypass(req *tikvrpc.Request) bool {
+	if req == nil {
+		return false
+	}
 	requestSource := req.GetRequestSource()
+	if len(requestSource) == 0 {
+		return false
+	}
 	// Check both coprocessor request type and the request source to ensure the request is an internal analyze request.
 	// Internal analyze request may consume a lot of resources, bypass it to avoid affecting the user experience.
 	// This bypass currently only works with NextGen.
@@ -206,10 +259,12 @@ type ResponseInfo struct {
 	respSize  uint64
 }
 
+var emptyResponseInfo ResponseInfo
+
 // MakeResponseInfo extracts the relevant information from a BatchResponse.
 func MakeResponseInfo(resp *tikvrpc.Response) *ResponseInfo {
 	if resp.Resp == nil {
-		return &ResponseInfo{}
+		return &emptyResponseInfo
 	}
 	// Parse the response to extract the info.
 	var (
@@ -251,7 +306,7 @@ func MakeResponseInfo(resp *tikvrpc.Response) *ResponseInfo {
 		// TODO: using a more accurate size rather than using the whole response size as the read bytes.
 		readBytes = uint64(r.Size())
 	default:
-		return &ResponseInfo{}
+		return &emptyResponseInfo
 	}
 	// Try to get read bytes from the `detailsV2`.
 	// TODO: clarify whether we should count the underlying storage engine read bytes or not.

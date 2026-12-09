@@ -533,6 +533,43 @@ type regionIndexMu struct {
 	regions        map[RegionVerID]*Region // cached regions are organized as regionVerID to region ref mapping
 	latestVersions map[uint64]RegionVerID  // cache the map from regionID to its latest RegionVerID
 	sorted         *SortedRegions          // cache regions are organized as sorted key to region ref mapping
+	version        atomic.Uint64           // monotonically incremented under Lock on any sorted mutation
+}
+
+const maxLocalSnapEntries = 4096
+
+type localLeaderEntry struct {
+	region   *Region
+	startKey []byte
+	endKey   []byte
+}
+
+type localLeaderSnapshot struct {
+	version   uint64
+	entries   []localLeaderEntry // sorted strictly ascending by startKey, non-overlapping
+	truncated bool
+}
+
+func (s *localLeaderSnapshot) search(key []byte) *Region {
+	entries := s.entries
+	lo, hi := 0, len(entries)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if bytes.Compare(entries[mid].startKey, key) <= 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	idx := lo - 1
+	if idx < 0 {
+		return nil
+	}
+	e := &entries[idx]
+	if len(e.endKey) > 0 && bytes.Compare(key, e.endKey) >= 0 {
+		return nil
+	}
+	return e.region
 }
 
 func newRegionIndexMu(rs []*Region) *regionIndexMu {
@@ -553,6 +590,7 @@ func (mu *regionIndexMu) refresh(r []*Region) {
 	mu.regions = newMu.regions
 	mu.latestVersions = newMu.latestVersions
 	mu.sorted = newMu.sorted
+	mu.version.Add(1)
 }
 
 // repeat wraps a `func()` as a schedulable fuction for `bgRunner`.
@@ -695,6 +733,9 @@ type RegionCache struct {
 	requestHealthFeedbackCallback func(ctx context.Context, addr string) error
 
 	mu regionIndexMu
+
+	localSnap         atomic.Pointer[localLeaderSnapshot]
+	localSnapBuilding atomic.Bool
 
 	stores storeCache
 
@@ -2270,6 +2311,7 @@ func (mu *regionIndexMu) insertRegionToCache(cachedRegion *Region, invalidateOld
 	// update related vars.
 	mu.regions[newVer] = cachedRegion
 	mu.latestVersions[newVer.id] = newVer
+	mu.version.Add(1)
 	return true
 }
 
@@ -2282,6 +2324,176 @@ func (c *RegionCache) searchCachedRegionByKey(key []byte, isEndKey bool) (*Regio
 		return nil, false
 	}
 	return region, !region.checkRegionCacheTTL(time.Now().Unix())
+}
+
+// ClusterID returns the cluster ID cached by this RegionCache.
+func (c *RegionCache) ClusterID() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.clusterID
+}
+
+func directAccessLocationForStore(store *Store) kv.AccessLocationType {
+	selfZoneLabel := config.GetGlobalConfig().ZoneLabel
+	if selfZoneLabel == "" || store == nil {
+		return kv.AccessUnknown
+	}
+	targetZoneLabel, _ := store.GetLabelValue(DCLabelKey)
+	if targetZoneLabel == "" {
+		return kv.AccessUnknown
+	}
+	if selfZoneLabel == targetZoneLabel {
+		return kv.AccessLocalZone
+	}
+	return kv.AccessCrossZone
+}
+
+func localLeaderWorkPeer(
+	r *Region,
+	isLocal func(addr string, storeID uint64) bool,
+) (store *Store, peer *metapb.Peer, addr string, ok bool) {
+	if r == nil || r.meta == nil {
+		return nil, nil, "", false
+	}
+	rs := r.getStore()
+	if rs == nil || rs.workTiKVIdx < 0 || int(rs.workTiKVIdx) >= rs.accessStoreNum(tiKVOnly) {
+		return nil, nil, "", false
+	}
+	s, p, _, storeIdx := r.WorkStorePeer(rs)
+	if s == nil || p == nil || p.IsWitness {
+		return nil, nil, "", false
+	}
+	if s.getResolveState() != resolved || s.StoreType() != tikvrpc.TiKV || s.getLivenessState() != reachable {
+		return nil, nil, "", false
+	}
+	if storeIdx < 0 || storeIdx >= len(rs.storeEpochs) || atomic.LoadUint32(&s.epoch) != rs.storeEpochs[storeIdx] {
+		return nil, nil, "", false
+	}
+	a := s.GetAddr()
+	if !isLocal(a, s.StoreID()) {
+		return nil, nil, "", false
+	}
+	return s, p, a, true
+}
+
+func (c *RegionCache) maybeRebuildLocalSnap(isLocal func(addr string, storeID uint64) bool) {
+	if !c.localSnapBuilding.CompareAndSwap(false, true) {
+		return
+	}
+	defer c.localSnapBuilding.Store(false)
+
+	c.mu.RLock()
+	ver := c.mu.version.Load()
+	now := time.Now().Unix()
+	entries := make([]localLeaderEntry, 0, min(len(c.mu.regions), 64))
+	truncated := false
+	c.mu.sorted.b.Ascend(func(item *btreeItem) bool {
+		r := item.cachedRegion
+		if r == nil || r.checkSyncFlags(needReloadOnAccess|needDelayedReloadReady) || r.isCacheTTLExpired(now) {
+			return true
+		}
+		if _, _, _, ok := localLeaderWorkPeer(r, isLocal); !ok {
+			return true
+		}
+		if len(entries) >= maxLocalSnapEntries {
+			truncated = true
+			return false
+		}
+		entries = append(entries, localLeaderEntry{
+			region:   r,
+			startKey: r.StartKey(),
+			endKey:   r.EndKey(),
+		})
+		return true
+	})
+	c.mu.RUnlock()
+
+	if c.mu.version.Load() == ver {
+		c.localSnap.Store(&localLeaderSnapshot{
+			version:   ver,
+			entries:   entries,
+			truncated: truncated,
+		})
+	}
+}
+
+func (c *RegionCache) lookupCachedLocalLeaderRegion(
+	key []byte,
+	isLocal func(addr string, storeID uint64) bool,
+) (r *Region, store *Store, peer *metapb.Peer, storeAddr string, ok bool) {
+	ver := c.mu.version.Load()
+	snap := c.localSnap.Load()
+	if snap != nil && snap.version == ver && len(snap.entries) > 0 {
+		if cand := snap.search(key); cand != nil {
+			if !cand.checkSyncFlags(needReloadOnAccess|needDelayedReloadReady) && cand.checkRegionCacheTTL(time.Now().Unix()) {
+				if s, p, addr, matched := localLeaderWorkPeer(cand, isLocal); matched {
+					return cand, s, p, addr, true
+				}
+			}
+			return nil, nil, nil, "", false
+		}
+	}
+
+	r, expired := c.searchCachedRegionByKey(key, false)
+	if r == nil || expired || r.checkSyncFlags(needReloadOnAccess|needDelayedReloadReady) {
+		return nil, nil, nil, "", false
+	}
+	s, p, addr, matched := localLeaderWorkPeer(r, isLocal)
+	if !matched {
+		return nil, nil, nil, "", false
+	}
+	if snap == nil || snap.version != ver || !snap.truncated {
+		c.maybeRebuildLocalSnap(isLocal)
+	}
+	return r, s, p, addr, true
+}
+
+// TryGetCachedLocalLeader returns the cached region metadata, leader peer,
+// and access location for key when the region is valid, unexpired, and its
+// leader is served locally.
+func (c *RegionCache) TryGetCachedLocalLeader(
+	key []byte,
+	isLocal func(addr string, storeID uint64) bool,
+) (regionID, confVer, version, peerID, peerStoreID uint64, peerRole int32, accessLocation kv.AccessLocationType, ok bool) {
+	r, store, peer, _, ok := c.lookupCachedLocalLeaderRegion(key, isLocal)
+	if !ok {
+		return 0, 0, 0, 0, 0, 0, kv.AccessUnknown, false
+	}
+	ep := r.meta.GetRegionEpoch()
+	if ep == nil {
+		return 0, 0, 0, 0, 0, 0, kv.AccessUnknown, false
+	}
+	return r.meta.Id, ep.ConfVer, ep.Version, peer.Id, peer.StoreId, int32(peer.Role), directAccessLocationForStore(store), true
+}
+
+// TryGetCachedLocalLeaderForWrite returns cached region metadata, leader peer,
+// voter/learner replica count, store address, access location, and key range
+// for a local write fast path when the region is valid, unexpired, and its
+// leader is local.
+func (c *RegionCache) TryGetCachedLocalLeaderForWrite(
+	key []byte,
+	isLocal func(addr string, storeID uint64) bool,
+) (regionID, confVer, version, peerID, peerStoreID uint64, peerRole int32, replicaNumber int64, storeAddr string, accessLocation kv.AccessLocationType, startKey, endKey []byte, ok bool) {
+	r, store, peer, addr, ok := c.lookupCachedLocalLeaderRegion(key, isLocal)
+	if !ok {
+		return 0, 0, 0, 0, 0, 0, 0, "", kv.AccessUnknown, nil, nil, false
+	}
+	ep := r.meta.GetRegionEpoch()
+	if ep == nil {
+		return 0, 0, 0, 0, 0, 0, 0, "", kv.AccessUnknown, nil, nil, false
+	}
+	replicas := int64(1)
+	if peers := r.meta.GetPeers(); len(peers) > 0 {
+		replicas = 0
+		for _, p := range peers {
+			role := p.GetRole()
+			if role == metapb.PeerRole_Voter || role == metapb.PeerRole_Learner {
+				replicas++
+			}
+		}
+	}
+	return r.meta.Id, ep.ConfVer, ep.Version, peer.Id, peer.StoreId, int32(peer.Role), replicas, addr, directAccessLocationForStore(store), r.StartKey(), r.EndKey(), true
 }
 
 // searchCachedRegionByID finds the region from cache by id.
@@ -3159,6 +3371,7 @@ func (c *RegionCache) gcRoundFunc(limit int) func(context.Context, time.Time) bo
 				c.mu.sorted.b.Delete(item)
 				c.mu.removeVersionFromCache(item.cachedRegion.VerID(), item.cachedRegion.GetID())
 			}
+			c.mu.version.Add(1)
 			c.mu.Unlock()
 		}
 
@@ -3548,4 +3761,12 @@ type regionCacheClientEventListener struct {
 // OnHealthFeedback implements the `client.ClientEventListener` interface.
 func (l *regionCacheClientEventListener) OnHealthFeedback(feedback *kvrpcpb.HealthFeedback) {
 	l.c.onHealthFeedback(feedback)
+}
+
+// GetAPIVersion returns the API version configured on the RegionCache codec.
+func (c *RegionCache) GetAPIVersion() kvrpcpb.APIVersion {
+	if c == nil || c.codec == nil {
+		return kvrpcpb.APIVersion_V1
+	}
+	return c.codec.GetAPIVersion()
 }
