@@ -75,27 +75,31 @@ func TestResolveDirectLocalStoreHonorsOverrides(t *testing.T) {
 	SetDefaultLocalStore(defStore)
 	t.Cleanup(func() { SetDefaultLocalStore(nil) })
 
-	// Default RPCClient (and interceptedClient wrapping it) resolves defaultLocalStore.
+	// Default RPCClient (and interceptedClient / reqCollapse wrapping it) resolves defaultLocalStore.
 	defaultRPC := NewRPCClient()
 	t.Cleanup(func() { _ = defaultRPC.Close() })
 	require.Same(t, defStore, ResolveDirectLocalStore(defaultRPC))
 	require.Same(t, defStore, ResolveDirectLocalStore(NewInterceptedClient(defaultRPC)))
+	require.Same(t, defStore, ResolveDirectLocalStore(NewReqCollapse(NewInterceptedClient(defaultRPC))))
 
 	// WithLocalStore(nil) explicitly disables local routing even when default is set.
 	disabledRPC := NewRPCClient(WithLocalStore(nil))
 	t.Cleanup(func() { _ = disabledRPC.Close() })
 	require.Nil(t, ResolveDirectLocalStore(disabledRPC))
 	require.Nil(t, ResolveDirectLocalStore(NewInterceptedClient(disabledRPC)))
+	require.Nil(t, ResolveDirectLocalStore(NewReqCollapse(NewInterceptedClient(disabledRPC))))
 
 	// WithLocalStore(custom) overrides defaultLocalStore.
 	overrideRPC := NewRPCClient(WithLocalStore(customStore))
 	t.Cleanup(func() { _ = overrideRPC.Close() })
 	require.Same(t, customStore, ResolveDirectLocalStore(overrideRPC))
 	require.Same(t, customStore, ResolveDirectLocalStore(NewInterceptedClient(overrideRPC)))
+	require.Same(t, customStore, ResolveDirectLocalStore(NewReqCollapse(NewInterceptedClient(overrideRPC))))
 
 	// Arbitrary custom/mock Client implementations return nil.
 	require.Nil(t, ResolveDirectLocalStore(emptyClient{}))
 	require.Nil(t, ResolveDirectLocalStore(NewInterceptedClient(emptyClient{})))
+	require.Nil(t, ResolveDirectLocalStore(NewReqCollapse(NewInterceptedClient(emptyClient{}))))
 }
 
 func TestSkipOnceRequestWaitRCPreservesPenaltyAndPriority(t *testing.T) {
