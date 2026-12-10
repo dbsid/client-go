@@ -277,6 +277,137 @@ func TestLocalStoreHealthFeedback(t *testing.T) {
 	require.EqualValues(t, 7, rec.got[0].GetStoreId())
 }
 
+type errorLocalStore struct {
+	fakeLocalStore
+	callFn func(ctx context.Context, req []byte, resp *tikvpb.BatchCommandsResponse_Response, timeout time.Duration) error
+}
+
+func (s *errorLocalStore) Call(ctx context.Context, req []byte, resp *tikvpb.BatchCommandsResponse_Response, timeout time.Duration) error {
+	if s.callFn != nil {
+		return s.callFn(ctx, req, resp, timeout)
+	}
+	return s.fakeLocalStore.Call(ctx, req, resp, timeout)
+}
+
+func TestLocalStoreRejectsAfterClose(t *testing.T) {
+	store := &fakeLocalStore{addr: "127.0.0.1:1", storeID: 7}
+	cli := NewRPCClient(WithLocalStore(store))
+	require.NoError(t, cli.Close())
+
+	_, err := cli.SendRequest(context.Background(), "127.0.0.1:1", newLocalGetRequest(7), time.Second)
+	require.ErrorContains(t, err, "rpcClient is closed")
+	require.EqualValues(t, 0, store.calls.Load())
+
+	rl := async.NewRunLoop()
+	var gotErr error
+	done := make(chan struct{})
+	cli.SendRequestAsync(context.Background(), "127.0.0.1:1", newLocalGetRequest(7), async.NewCallback(rl, func(_ *tikvrpc.Response, err error) {
+		gotErr = err
+		close(done)
+	}))
+	for {
+		select {
+		case <-done:
+			require.ErrorContains(t, gotErr, "rpcClient is closed")
+			require.EqualValues(t, 0, store.calls.Load())
+			return
+		default:
+			_, err := rl.Exec(context.Background())
+			require.NoError(t, err)
+		}
+	}
+}
+
+func TestLocalStoreAsyncCancelAndErrorRaceFree(t *testing.T) {
+	for range 200 {
+		store := &errorLocalStore{
+			fakeLocalStore: fakeLocalStore{addr: "127.0.0.1:1", storeID: 7},
+			callFn: func(ctx context.Context, _ []byte, _ *tikvpb.BatchCommandsResponse_Response, _ time.Duration) error {
+				// Return error concurrently with context cancellation.
+				return context.DeadlineExceeded
+			},
+		}
+		cli := NewRPCClient(WithLocalStore(store))
+		ctx, cancel := context.WithCancel(context.Background())
+		rl := async.NewRunLoop()
+		done := make(chan struct{})
+		cli.SendRequestAsync(ctx, "127.0.0.1:1", newLocalGetRequest(7), async.NewCallback(rl, func(_ *tikvrpc.Response, _ error) {
+			close(done)
+		}))
+		cancel()
+		for {
+			select {
+			case <-done:
+				goto next
+			default:
+				_, err := rl.Exec(context.Background())
+				require.NoError(t, err)
+			}
+		}
+	next:
+		_ = cli.Close()
+	}
+
+	// Pre-canceled context must not race on stop callback registration.
+	store := &fakeLocalStore{addr: "127.0.0.1:1", storeID: 7}
+	cli := NewRPCClient(WithLocalStore(store))
+	defer cli.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rl := async.NewRunLoop()
+	var gotErr error
+	done := make(chan struct{})
+	cli.SendRequestAsync(ctx, "127.0.0.1:1", newLocalGetRequest(7), async.NewCallback(rl, func(_ *tikvrpc.Response, err error) {
+		gotErr = err
+		close(done)
+	}))
+	for {
+		select {
+		case <-done:
+			require.ErrorIs(t, gotErr, context.Canceled)
+			require.EqualValues(t, 0, store.calls.Load())
+			return
+		default:
+			_, err := rl.Exec(context.Background())
+			require.NoError(t, err)
+		}
+	}
+}
+
+type feedbackResponseLocalStore struct {
+	reportingLocalStore
+}
+
+func (s *feedbackResponseLocalStore) Call(_ context.Context, _ []byte, resp *tikvpb.BatchCommandsResponse_Response, _ time.Duration) error {
+	resp.Cmd = &tikvpb.BatchCommandsResponse_Response_GetHealthFeedback{
+		GetHealthFeedback: &kvrpcpb.GetHealthFeedbackResponse{
+			HealthFeedback: &kvrpcpb.HealthFeedback{StoreId: s.storeID, FeedbackSeqNo: 42, SlowScore: 9},
+		},
+	}
+	return nil
+}
+
+func TestLocalStoreHealthFeedbackUsesResponseWithoutDoubleFetch(t *testing.T) {
+	store := &feedbackResponseLocalStore{
+		reportingLocalStore: reportingLocalStore{fakeLocalStore: fakeLocalStore{addr: "127.0.0.1:1", storeID: 7}},
+	}
+	cli := NewRPCClient(WithLocalStore(store))
+	defer cli.Close()
+	rec := &feedbackRecorder{}
+	cli.SetEventListener(rec)
+
+	req := tikvrpc.NewRequest(tikvrpc.CmdGetHealthFeedback, &kvrpcpb.GetHealthFeedbackRequest{})
+	req.Context.Peer = &metapb.Peer{StoreId: 7}
+	_, err := cli.SendRequest(context.Background(), "127.0.0.1:1", req, time.Second)
+	require.NoError(t, err)
+	require.EqualValues(t, 0, store.asked.Load(), "must use attached HealthFeedback without extra FFI call")
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	require.Len(t, rec.got, 1)
+	require.EqualValues(t, 42, rec.got[0].GetFeedbackSeqNo())
+	require.EqualValues(t, 9, rec.got[0].GetSlowScore())
+}
+
 type fastAsyncLocalStore struct {
 	fakeLocalStore
 	fastGetCalls       atomic.Int32

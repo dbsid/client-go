@@ -212,6 +212,7 @@ type RPCClient struct {
 	// Periodically check whether there is any connection that is idle and then close and remove these connections.
 	// Implement background cleanup.
 	isClosed bool
+	closed   atomic.Bool
 
 	connMonitor *connMonitor
 
@@ -313,6 +314,7 @@ func (c *RPCClient) closeConns() {
 	c.Lock()
 	if !c.isClosed {
 		c.isClosed = true
+		c.closed.Store(true)
 		// close all connections
 		for _, pool := range c.connPools {
 			pool.Close()
@@ -355,6 +357,9 @@ func (c *RPCClient) sendRequest(ctx context.Context, addr string, req *tikvrpc.R
 	}
 
 	// tidb-one: fast zero-protobuf in-process path before AttachContext allocation.
+	if c.closed.Load() {
+		return nil, errors.New("rpcClient is closed")
+	}
 	if timeout <= 0 && c.localStoreFor(addr, req) != nil {
 		getLocalCmdMetric(req.Type).err.Inc()
 		return nil, errors.WithStack(context.DeadlineExceeded)

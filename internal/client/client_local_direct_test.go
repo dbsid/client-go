@@ -75,27 +75,53 @@ func TestResolveDirectLocalStoreHonorsOverrides(t *testing.T) {
 	SetDefaultLocalStore(defStore)
 	t.Cleanup(func() { SetDefaultLocalStore(nil) })
 
-	// Default RPCClient (and interceptedClient wrapping it) resolves defaultLocalStore.
+	// Default RPCClient (and interceptedClient / reqCollapse wrapping it) resolves defaultLocalStore.
 	defaultRPC := NewRPCClient()
 	t.Cleanup(func() { _ = defaultRPC.Close() })
 	require.Same(t, defStore, ResolveDirectLocalStore(defaultRPC))
 	require.Same(t, defStore, ResolveDirectLocalStore(NewInterceptedClient(defaultRPC)))
+	require.Same(t, defStore, ResolveDirectLocalStore(NewReqCollapse(NewInterceptedClient(defaultRPC))))
 
 	// WithLocalStore(nil) explicitly disables local routing even when default is set.
 	disabledRPC := NewRPCClient(WithLocalStore(nil))
 	t.Cleanup(func() { _ = disabledRPC.Close() })
 	require.Nil(t, ResolveDirectLocalStore(disabledRPC))
 	require.Nil(t, ResolveDirectLocalStore(NewInterceptedClient(disabledRPC)))
+	require.Nil(t, ResolveDirectLocalStore(NewReqCollapse(NewInterceptedClient(disabledRPC))))
 
 	// WithLocalStore(custom) overrides defaultLocalStore.
 	overrideRPC := NewRPCClient(WithLocalStore(customStore))
 	t.Cleanup(func() { _ = overrideRPC.Close() })
 	require.Same(t, customStore, ResolveDirectLocalStore(overrideRPC))
 	require.Same(t, customStore, ResolveDirectLocalStore(NewInterceptedClient(overrideRPC)))
+	require.Same(t, customStore, ResolveDirectLocalStore(NewReqCollapse(NewInterceptedClient(overrideRPC))))
 
 	// Arbitrary custom/mock Client implementations return nil.
 	require.Nil(t, ResolveDirectLocalStore(emptyClient{}))
 	require.Nil(t, ResolveDirectLocalStore(NewInterceptedClient(emptyClient{})))
+	require.Nil(t, ResolveDirectLocalStore(NewReqCollapse(NewInterceptedClient(emptyClient{}))))
+
+	// Closed RPCClient must return nil so direct local paths never bypass Close().
+	closingRPC := NewRPCClient(WithLocalStore(customStore))
+	require.Same(t, customStore, ResolveDirectLocalStore(closingRPC))
+	require.NoError(t, closingRPC.Close())
+	require.Nil(t, ResolveDirectLocalStore(closingRPC))
+	require.Nil(t, ResolveDirectLocalStore(NewInterceptedClient(closingRPC)))
+	// Even with timeout <= 0, closed RPCClient reports closed rather than DeadlineExceeded (R-16).
+	_, closeErr := closingRPC.SendRequest(context.Background(), "127.0.0.1:20160", tikvrpc.NewRequest(tikvrpc.CmdGet, &kvrpcpb.GetRequest{}), 0)
+	require.ErrorContains(t, closeErr, "rpcClient is closed")
+}
+
+func TestLocalPreSubmitErrorWrapUnwrap(t *testing.T) {
+	wrapped := WrapLocalPreSubmitError(context.DeadlineExceeded)
+	require.ErrorIs(t, wrapped, context.DeadlineExceeded)
+	unwrapped, ok := UnwrapLocalPreSubmitError(wrapped)
+	require.True(t, ok)
+	require.Equal(t, context.DeadlineExceeded, unwrapped)
+
+	_, ok = UnwrapLocalPreSubmitError(context.DeadlineExceeded)
+	require.False(t, ok)
+	require.Nil(t, WrapLocalPreSubmitError(nil))
 }
 
 func TestSkipOnceRequestWaitRCPreservesPenaltyAndPriority(t *testing.T) {
