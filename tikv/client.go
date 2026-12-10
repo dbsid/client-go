@@ -97,6 +97,17 @@ type LocalDirectPrewriteStore = client.LocalDirectPrewriteStore
 // ErrLocalStoreUnavailable tells the client to fall back to gRPC.
 var ErrLocalStoreUnavailable = client.ErrLocalStoreUnavailable
 
+// WrapLocalPreSubmitError marks an error returned by LocalDirectPrewriteStore
+// as having occurred strictly before submitting to local Raft.
+func WrapLocalPreSubmitError(err error) error {
+	return client.WrapLocalPreSubmitError(err)
+}
+
+// UnwrapLocalPreSubmitError unwraps an error wrapped by WrapLocalPreSubmitError.
+func UnwrapLocalPreSubmitError(err error) (error, bool) {
+	return client.UnwrapLocalPreSubmitError(err)
+}
+
 // WithLocalStore sets the in-process store used by the RPC client.
 func WithLocalStore(store LocalStore) ClientOpt {
 	return client.WithLocalStore(store)

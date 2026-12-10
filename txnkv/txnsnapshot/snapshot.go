@@ -966,7 +966,11 @@ func (s *KVSnapshot) tryLocalGetDirectLocked(ctx context.Context, k []byte, opt 
 	if s.readTimeout > 0 {
 		timeout = s.readTimeout
 	}
-	dReq.MaxExecutionDurationMs = uint64(timeout.Milliseconds())
+	timeoutMs := uint64(timeout.Milliseconds())
+	if timeout > 0 && timeoutMs == 0 {
+		timeoutMs = 1
+	}
+	dReq.MaxExecutionDurationMs = timeoutMs
 	s.mu.RUnlock()
 	unlocked = true
 

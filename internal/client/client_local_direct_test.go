@@ -100,6 +100,25 @@ func TestResolveDirectLocalStoreHonorsOverrides(t *testing.T) {
 	require.Nil(t, ResolveDirectLocalStore(emptyClient{}))
 	require.Nil(t, ResolveDirectLocalStore(NewInterceptedClient(emptyClient{})))
 	require.Nil(t, ResolveDirectLocalStore(NewReqCollapse(NewInterceptedClient(emptyClient{}))))
+
+	// Closed RPCClient must return nil so direct local paths never bypass Close().
+	closingRPC := NewRPCClient(WithLocalStore(customStore))
+	require.Same(t, customStore, ResolveDirectLocalStore(closingRPC))
+	require.NoError(t, closingRPC.Close())
+	require.Nil(t, ResolveDirectLocalStore(closingRPC))
+	require.Nil(t, ResolveDirectLocalStore(NewInterceptedClient(closingRPC)))
+}
+
+func TestLocalPreSubmitErrorWrapUnwrap(t *testing.T) {
+	wrapped := WrapLocalPreSubmitError(context.DeadlineExceeded)
+	require.ErrorIs(t, wrapped, context.DeadlineExceeded)
+	unwrapped, ok := UnwrapLocalPreSubmitError(wrapped)
+	require.True(t, ok)
+	require.Equal(t, context.DeadlineExceeded, unwrapped)
+
+	_, ok = UnwrapLocalPreSubmitError(context.DeadlineExceeded)
+	require.False(t, ok)
+	require.Nil(t, WrapLocalPreSubmitError(nil))
 }
 
 func TestSkipOnceRequestWaitRCPreservesPenaltyAndPriority(t *testing.T) {

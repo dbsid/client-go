@@ -2292,6 +2292,10 @@ func (c *twoPhaseCommitter) tryLocalOnePCPrewriteDirect(ctx context.Context, bo 
 			client.RecordLocalDirectCmdFallback(tikvrpc.CmdPrewrite)
 			return false, rcState.FallbackRC(), nil
 		}
+		if preErr, ok := client.UnwrapLocalPreSubmitError(err); ok {
+			client.RecordLocalDirectCmdErr(tikvrpc.CmdPrewrite)
+			return true, client.LocalDirectFallbackRC{}, preErr
+		}
 		client.RecordLocalDirectCmdErr(tikvrpc.CmdPrewrite)
 		// Once submitted to local Raft, any error (including caller context
 		// cancel/timeout) leaves the 1PC outcome undetermined.
