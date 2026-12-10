@@ -117,6 +117,20 @@ type kvstore interface {
 // based on the keys count for BatchPointGet and PointGet
 type ReplicaReadAdjuster func(int) (locate.StoreSelectorOption, kv.ReplicaReadType)
 
+// timeoutMillis converts a positive duration to milliseconds, rounding
+// positive sub-millisecond timeouts up to 1ms so they do not truncate to 0
+// ("no timeout") on the wire.
+func timeoutMillis(d time.Duration) uint64 {
+	if d <= 0 {
+		return 0
+	}
+	ms := uint64(d.Milliseconds())
+	if ms == 0 {
+		return 1
+	}
+	return ms
+}
+
 // KVSnapshot implements the tidbkv.Snapshot interface.
 type KVSnapshot struct {
 	store           kvstore
@@ -690,7 +704,7 @@ func (s *KVSnapshot) batchGetSingleRegion(bo *retry.Backoffer, batch batchKeys, 
 			useConfigurableKVTimeout = false
 			timeout = s.readTimeout
 		}
-		req.MaxExecutionDurationMs = uint64(timeout.Milliseconds())
+		req.MaxExecutionDurationMs = timeoutMillis(timeout)
 		ops := make([]locate.StoreSelectorOption, 0, 2)
 		if len(matchStoreLabels) > 0 {
 			ops = append(ops, locate.WithMatchLabels(matchStoreLabels))
@@ -966,11 +980,7 @@ func (s *KVSnapshot) tryLocalGetDirectLocked(ctx context.Context, k []byte, opt 
 	if s.readTimeout > 0 {
 		timeout = s.readTimeout
 	}
-	timeoutMs := uint64(timeout.Milliseconds())
-	if timeout > 0 && timeoutMs == 0 {
-		timeoutMs = 1
-	}
-	dReq.MaxExecutionDurationMs = timeoutMs
+	dReq.MaxExecutionDurationMs = timeoutMillis(timeout)
 	s.mu.RUnlock()
 	unlocked = true
 
@@ -998,6 +1008,12 @@ func (s *KVSnapshot) tryLocalGetDirectLocked(ctx context.Context, k []byte, opt 
 	rcState := &sc.rcState
 	if err := client.BeginLocalDirectGetRC(ctx, dReq, accessLocation, rcState); err != nil {
 		return kv.ValueEntry{}, true, client.LocalDirectFallbackRC{}, err
+	}
+	// Re-check after blocking RC wait in case RPCClient.Close() ran concurrently.
+	if client.ResolveDirectLocalStore(s.store.GetTiKVClient()) == nil {
+		s.mu.RLock()
+		unlocked = false
+		return kv.ValueEntry{}, false, rcState.FallbackRC(), nil
 	}
 	start := time.Now()
 	dResp := &sc.resp
@@ -1147,7 +1163,7 @@ func (s *KVSnapshot) get(ctx context.Context, bo *retry.Backoffer, k []byte, opt
 			useConfigurableKVTimeout = false
 			timeout = s.readTimeout
 		}
-		req.MaxExecutionDurationMs = uint64(timeout.Milliseconds())
+		req.MaxExecutionDurationMs = timeoutMillis(timeout)
 		resp, _, _, err := cli.SendReqCtx(bo, req, loc.Region, timeout, tikvrpc.TiKV, "", ops...)
 		if err != nil {
 			return kv.ValueEntry{}, err

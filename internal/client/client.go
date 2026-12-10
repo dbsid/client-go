@@ -357,6 +357,9 @@ func (c *RPCClient) sendRequest(ctx context.Context, addr string, req *tikvrpc.R
 	}
 
 	// tidb-one: fast zero-protobuf in-process path before AttachContext allocation.
+	if c.closed.Load() {
+		return nil, errors.New("rpcClient is closed")
+	}
 	if timeout <= 0 && c.localStoreFor(addr, req) != nil {
 		getLocalCmdMetric(req.Type).err.Inc()
 		return nil, errors.WithStack(context.DeadlineExceeded)

@@ -107,6 +107,9 @@ func TestResolveDirectLocalStoreHonorsOverrides(t *testing.T) {
 	require.NoError(t, closingRPC.Close())
 	require.Nil(t, ResolveDirectLocalStore(closingRPC))
 	require.Nil(t, ResolveDirectLocalStore(NewInterceptedClient(closingRPC)))
+	// Even with timeout <= 0, closed RPCClient reports closed rather than DeadlineExceeded (R-16).
+	_, closeErr := closingRPC.SendRequest(context.Background(), "127.0.0.1:20160", tikvrpc.NewRequest(tikvrpc.CmdGet, &kvrpcpb.GetRequest{}), 0)
+	require.ErrorContains(t, closeErr, "rpcClient is closed")
 }
 
 func TestLocalPreSubmitErrorWrapUnwrap(t *testing.T) {

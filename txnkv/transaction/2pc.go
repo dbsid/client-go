@@ -2280,6 +2280,10 @@ func (c *twoPhaseCommitter) tryLocalOnePCPrewriteDirect(ctx context.Context, bo 
 	if err := bo.GetCtx().Err(); err != nil {
 		return true, client.LocalDirectFallbackRC{}, errors.WithStack(err)
 	}
+	// Re-check after blocking RC wait in case RPCClient.Close() ran concurrently.
+	if client.ResolveDirectLocalStore(c.store.GetTiKVClient()) == nil {
+		return false, rcState.FallbackRC(), nil
+	}
 
 	reqBegin := time.Now()
 	resp := &sc.resp
