@@ -139,7 +139,7 @@ func (s *KVSnapshot) tryBatchGetSingleRegionUsingAsyncAPI(
 	if s.readTimeout > 0 {
 		timeout = s.readTimeout
 	}
-	req.MaxExecutionDurationMs = uint64(timeout.Milliseconds())
+	req.MaxExecutionDurationMs = timeoutMillis(timeout)
 
 	ops := make([]locate.StoreSelectorOption, 0, 2)
 	if len(matchStoreLabels) > 0 {
@@ -284,7 +284,7 @@ func (s *KVSnapshot) retryBatchGetSingleRegionAfterAsyncAPI(
 			req.EnableStaleWithMixedReplicaRead()
 		}
 		timeout := client.ReadTimeoutMedium
-		req.MaxExecutionDurationMs = uint64(timeout.Milliseconds())
+		req.MaxExecutionDurationMs = timeoutMillis(timeout)
 		ops := make([]locate.StoreSelectorOption, 0, 2)
 		if len(matchStoreLabels) > 0 {
 			ops = append(ops, locate.WithMatchLabels(matchStoreLabels))

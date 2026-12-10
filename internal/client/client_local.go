@@ -40,6 +40,46 @@ import (
 // client then sends the request through gRPC instead.
 var ErrLocalStoreUnavailable = errors.New("local store is unavailable")
 
+// LocalPreSubmitError wraps an error returned by a LocalDirectPrewriteStore
+// before submitting the 1PC write to local Raft (for example pre-submit
+// context cancellation or deadline expiry). Callers unwrap it so the
+// transaction is NOT marked ErrResultUndetermined when nothing was submitted.
+type LocalPreSubmitError struct {
+	Err error
+}
+
+func (e *LocalPreSubmitError) Error() string {
+	if e == nil || e.Err == nil {
+		return "local prewrite aborted before submission"
+	}
+	return e.Err.Error()
+}
+
+func (e *LocalPreSubmitError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// WrapLocalPreSubmitError marks err as occurring prior to Raft submission.
+func WrapLocalPreSubmitError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &LocalPreSubmitError{Err: err}
+}
+
+// UnwrapLocalPreSubmitError returns the underlying error if err occurred
+// strictly prior to submitting a local 1PC prewrite to Raft.
+func UnwrapLocalPreSubmitError(err error) (error, bool) {
+	var preErr *LocalPreSubmitError
+	if errors.As(err, &preErr) && preErr.Err != nil {
+		return preErr.Err, true
+	}
+	return nil, false
+}
+
 // LocalStore is a TiKV store running in the same process as the client.
 //
 // When the target of a request is a local store, RPCClient skips gRPC and the
@@ -246,9 +286,48 @@ const localFeedbackRetry = 10 * time.Second
 // is due, or at once for an explicit GetHealthFeedback request (as TiKV
 // attaches it to the stream for one). One caller at a time fetches it; the
 // others return at once.
-func (c *RPCClient) maybeLocalHealthFeedback(store LocalStore, cmd tikvrpc.CmdType) {
+func updateMaxInt64(v *atomic.Int64, candidate int64) {
+	for {
+		cur := v.Load()
+		if cur >= candidate {
+			return
+		}
+		if v.CompareAndSwap(cur, candidate) {
+			return
+		}
+	}
+}
+
+func releaseEncodedBatchCmd(req *tikvpb.BatchCommandsRequest_Request) {
+	if req == nil {
+		return
+	}
+	if encoded, _ := req.Cmd.(*encodedBatchCmd); encoded != nil && encoded.data != nil {
+		globalEncodedMsgDataPool.Put(encoded.data)
+		encoded.data = nil
+	}
+}
+
+func (c *RPCClient) maybeLocalHealthFeedback(store LocalStore, cmd tikvrpc.CmdType, resp *tikvrpc.Response) {
+	if c.option == nil {
+		return
+	}
+	h := c.eventListener.Load()
+	if h == nil {
+		return
+	}
+	// For an explicit GetHealthFeedback request, deliver the feedback already
+	// attached to the response instead of making a second FFI call.
+	if cmd == tikvrpc.CmdGetHealthFeedback && resp != nil {
+		if fbResp, ok := resp.Resp.(*kvrpcpb.GetHealthFeedbackResponse); ok {
+			if fb := fbResp.GetHealthFeedback(); fb != nil {
+				(*h).OnHealthFeedback(fb)
+				return
+			}
+		}
+	}
 	r, ok := store.(LocalHealthReporter)
-	if !ok || c.option == nil {
+	if !ok {
 		return
 	}
 	at := &c.option.localFeedbackAt
@@ -263,11 +342,9 @@ func (c *RPCClient) maybeLocalHealthFeedback(store LocalStore, cmd tikvrpc.CmdTy
 		return
 	}
 	if interval > 0 {
-		at.Store(now + int64(interval))
+		updateMaxInt64(at, now+int64(interval))
 	}
-	if h := c.eventListener.Load(); h != nil {
-		(*h).OnHealthFeedback(feedback)
-	}
+	(*h).OnHealthFeedback(feedback)
 }
 
 type localStoreHolder struct {
@@ -315,7 +392,7 @@ func WithLocalStore(store LocalStore) Opt {
 // RPCClient, honoring WithLocalStore (including WithLocalStore(nil)) over the
 // process-wide default.
 func (c *RPCClient) DirectLocalStore() LocalStore {
-	if c == nil {
+	if c == nil || c.closed.Load() {
 		return nil
 	}
 	if c.option != nil && c.option.localStoreSet {
@@ -501,6 +578,9 @@ func (c *RPCClient) sendRequestLocalFast(
 	if store == nil {
 		return nil, localFastMiss, nil
 	}
+	if c.closed.Load() {
+		return nil, localFastHandled, errors.Errorf("rpcClient is closed")
+	}
 	if hasTimeout && timeout <= 0 {
 		getLocalCmdMetric(req.Type).err.Inc()
 		return nil, localFastHandled, errors.WithStack(context.DeadlineExceeded)
@@ -611,7 +691,6 @@ func (c *RPCClient) sendRequestLocalFast(
 			m.fallback.Inc()
 			return nil, localFastFallbackGRPC, nil
 		}
-		c.maybeLocalHealthFeedback(store, req.Type)
 		m.err.Inc()
 		return nil, localFastHandled, err
 	}
@@ -619,7 +698,7 @@ func (c *RPCClient) sendRequestLocalFast(
 		return nil, localFastMiss, nil
 	}
 	m := getLocalCmdMetric(req.Type)
-	c.maybeLocalHealthFeedback(store, req.Type)
+	c.maybeLocalHealthFeedback(store, req.Type, rpcResp)
 	m.ok.Inc()
 	m.dur.Observe(time.Since(start).Seconds())
 	if rpcResp != nil && !resourcecontrol.ShouldBypass(req) {
@@ -653,6 +732,9 @@ func (c *RPCClient) sendRequestLocal(
 	if store == nil {
 		return nil, false, nil
 	}
+	if c.closed.Load() {
+		return nil, true, errors.Errorf("rpcClient is closed")
+	}
 	if trace.IsEnabled() {
 		defer trace.StartRegion(ctx, req.Type.String()).End()
 	}
@@ -667,9 +749,14 @@ func (c *RPCClient) sendRequestLocal(
 	}
 	resp, fallback, err := sendLocalRequest(ctx, store, batchReq, req.Type, timeout)
 	if fallback {
+		// RPCClient.sendRequest builds a fresh BatchCommandsRequest for gRPC,
+		// so return our pooled encoding buffer before falling back.
+		releaseEncodedBatchCmd(batchReq)
 		return nil, false, nil
 	}
-	c.maybeLocalHealthFeedback(store, req.Type)
+	if err == nil {
+		c.maybeLocalHealthFeedback(store, req.Type, resp)
+	}
 	if resp != nil && !resourcecontrol.ShouldBypass(req) {
 		collectRUV2FromExecDetails(ctx, resp.GetExecDetailsV2())
 	}
@@ -700,13 +787,26 @@ func (c *RPCClient) sendRequestAsyncLocal(
 	if store == nil {
 		return false
 	}
-	if err := encodeRequestCmd(batchReq); err != nil {
+	finishTrace := func() {
 		if spanRPC != nil {
 			spanRPC.Finish()
 		}
 		if regionRPC != nil {
 			regionRPC.End()
 		}
+	}
+	if c.closed.Load() {
+		finishTrace()
+		cb.Invoke(nil, errors.Errorf("rpcClient is closed"))
+		return true
+	}
+	if err := ctx.Err(); err != nil {
+		finishTrace()
+		cb.Invoke(nil, err)
+		return true
+	}
+	if err := encodeRequestCmd(batchReq); err != nil {
+		finishTrace()
 		cb.Invoke(nil, err)
 		return true
 	}
@@ -718,10 +818,21 @@ func (c *RPCClient) sendRequestAsyncLocal(
 		pri:           req.GetResourceControlContext().GetOverridePriority(),
 		reqArriveAt:   time.Now(),
 	}
-	var stop func() bool
+	var (
+		done            atomic.Bool
+		stopFn          atomic.Pointer[func() bool]
+		fallbackPool    atomic.Pointer[connPool]
+		fallbackMetrics atomic.Pointer[storeMetrics]
+	)
 	entry.cb.Inject(func(resp *tikvrpc.Response, err error) (*tikvrpc.Response, error) {
-		if stop != nil {
-			stop()
+		done.Store(true)
+		if s := stopFn.Load(); s != nil {
+			(*s)()
+		}
+		if sm := fallbackMetrics.Load(); sm != nil {
+			elapsed := time.Since(entry.reqArriveAt)
+			observeBatchRequestCompletion(entry, err)
+			sm.updateRPCMetrics(req, resp, elapsed)
 		}
 		if resp != nil && !resourcecontrol.ShouldBypass(req) {
 			collectRUV2FromExecDetails(ctx, resp.GetExecDetailsV2())
@@ -740,19 +851,29 @@ func (c *RPCClient) sendRequestAsyncLocal(
 		if useCodec && err == nil {
 			resp, err = c.option.codec.DecodeResponse(req, resp)
 		}
+		if pool := fallbackPool.Load(); pool != nil {
+			err = WrapErrConn(err, pool)
+		}
 		return resp, err
 	})
-	stop = context.AfterFunc(ctx, func() {
-		entry.error(ctx.Err())
+	stop := context.AfterFunc(ctx, func() {
 		atomic.StoreInt32(&entry.canceled, 1)
+		entry.error(ctx.Err())
 	})
+	stopFn.Store(&stop)
+	if done.Load() {
+		stop()
+	}
 	go func() {
 		resp, fallback, err := callLocal(entry.ctx, store, entry.req, req.Type, 0)
 		if fallback {
-			c.queueBatchEntry(addr, entry)
+			if entry.isCanceled() {
+				releaseEncodedBatchCmd(entry.req)
+				return
+			}
+			c.queueBatchEntry(addr, req.Context.GetPeer().GetStoreId(), entry, &fallbackPool, &fallbackMetrics)
 			return
 		}
-		c.maybeLocalHealthFeedback(store, req.Type)
 		if entry.isCanceled() {
 			return
 		}
@@ -760,23 +881,42 @@ func (c *RPCClient) sendRequestAsyncLocal(
 			entry.error(err)
 			return
 		}
-		entry.response(resp)
+		rpcResp, decodeErr := tikvrpc.FromBatchCommandsResponse(resp)
+		if decodeErr != nil {
+			entry.error(decodeErr)
+			return
+		}
+		c.maybeLocalHealthFeedback(store, req.Type, rpcResp)
+		entry.cb.Schedule(rpcResp, nil)
 	}()
 	return true
 }
 
 // queueBatchEntry sends an encoded entry through the gRPC batch connection
 // to addr.
-func (c *RPCClient) queueBatchEntry(addr string, entry *batchCommandsEntry) {
+func (c *RPCClient) queueBatchEntry(
+	addr string,
+	storeID uint64,
+	entry *batchCommandsEntry,
+	fallbackPool *atomic.Pointer[connPool],
+	smPtr *atomic.Pointer[storeMetrics],
+) {
 	connPool, err := c.getConnPool(addr, true)
 	if err != nil {
+		releaseEncodedBatchCmd(entry.req)
 		entry.error(err)
 		return
 	}
+	sm := connPool.getStoreMetrics(storeID)
+	entry.batchRequestMetrics = sm.batchReqStage
+	smPtr.Store(sm)
+	fallbackPool.Store(connPool)
 	select {
 	case connPool.batchConn.batchCommandsCh <- entry:
 	case <-entry.ctx.Done():
+		releaseEncodedBatchCmd(entry.req)
 	case <-connPool.batchConn.closed:
+		releaseEncodedBatchCmd(entry.req)
 		entry.error(errors.New("batchConn closed"))
 	}
 }

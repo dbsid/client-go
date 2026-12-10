@@ -2280,6 +2280,10 @@ func (c *twoPhaseCommitter) tryLocalOnePCPrewriteDirect(ctx context.Context, bo 
 	if err := bo.GetCtx().Err(); err != nil {
 		return true, client.LocalDirectFallbackRC{}, errors.WithStack(err)
 	}
+	// Re-check after blocking RC wait in case RPCClient.Close() ran concurrently.
+	if client.ResolveDirectLocalStore(c.store.GetTiKVClient()) == nil {
+		return false, rcState.FallbackRC(), nil
+	}
 
 	reqBegin := time.Now()
 	resp := &sc.resp
@@ -2291,6 +2295,10 @@ func (c *twoPhaseCommitter) tryLocalOnePCPrewriteDirect(ctx context.Context, bo 
 		if errors.Is(err, client.ErrLocalStoreUnavailable) {
 			client.RecordLocalDirectCmdFallback(tikvrpc.CmdPrewrite)
 			return false, rcState.FallbackRC(), nil
+		}
+		if preErr, ok := client.UnwrapLocalPreSubmitError(err); ok {
+			client.RecordLocalDirectCmdErr(tikvrpc.CmdPrewrite)
+			return true, client.LocalDirectFallbackRC{}, preErr
 		}
 		client.RecordLocalDirectCmdErr(tikvrpc.CmdPrewrite)
 		// Once submitted to local Raft, any error (including caller context
