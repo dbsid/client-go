@@ -59,6 +59,16 @@ type reqCollapse struct {
 func NewReqCollapse(client Client) Client {
 	return &reqCollapse{client}
 }
+
+// DirectLocalStore delegates to the wrapped client when it exposes an
+// in-process LocalStore. Custom/mock Client wrappers return nil.
+func (r reqCollapse) DirectLocalStore() LocalStore {
+	if provider, ok := r.Client.(interface{ DirectLocalStore() LocalStore }); ok {
+		return provider.DirectLocalStore()
+	}
+	return nil
+}
+
 func (r reqCollapse) Close() error {
 	if r.Client == nil {
 		panic("client should not be nil")

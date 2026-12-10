@@ -48,6 +48,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/opentracing/opentracing-go"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pkg/errors"
 	"github.com/prometheus/client_golang/prometheus"
@@ -63,6 +64,8 @@ import (
 	"github.com/tikv/client-go/v2/metrics"
 	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/tikvrpc"
+	"github.com/tikv/client-go/v2/tikvrpc/interceptor"
+	"github.com/tikv/client-go/v2/trace"
 	"github.com/tikv/client-go/v2/txnkv/txnlock"
 	"github.com/tikv/client-go/v2/util"
 	"github.com/tikv/client-go/v2/util/redact"
@@ -1819,6 +1822,14 @@ func (c *twoPhaseCommitter) execute(ctx context.Context) (err error) {
 			c.hasTriedOnePC = true
 		}
 	}
+	if c.txn.expectedPrevCommitTS != 0 {
+		if !c.isOnePC() || c.isPessimistic || c.mutations.Len() != 1 ||
+			!bytes.Equal(c.mutations.GetKey(0), c.txn.expectedPrevCommitKey) {
+			return tikverr.NewErrWriteConflictWithArgs(
+				c.startTS, 0, 0, c.txn.expectedPrevCommitKey, kvrpcpb.WriteConflict_Optimistic,
+			)
+		}
+	}
 
 	// if lazy uniqueness check is enabled in TiDB (@@constraint_check_in_place_pessimistic=0), for_update_ts might be
 	// zero for a pessimistic transaction. We set it to the start_ts to force the PrewritePessimistic path in TiKV.
@@ -1894,7 +1905,19 @@ func (c *twoPhaseCommitter) execute(ctx context.Context) (err error) {
 
 	start := time.Now()
 
-	err = c.prewriteMutations(bo, c.mutations)
+	if handled, fallbackRC, directErr := c.tryLocalOnePCPrewriteDirect(ctx, bo); handled {
+		err = directErr
+	} else if c.txn.expectedPrevCommitTS != 0 {
+		// Never fall back to protobuf prewriteMutations which cannot enforce expectedPrevCommitTS.
+		err = tikverr.NewErrWriteConflictWithArgs(
+			c.startTS, 0, 0, c.txn.expectedPrevCommitKey, kvrpcpb.WriteConflict_Optimistic,
+		)
+	} else {
+		if fallbackRC.Active {
+			bo.SetCtx(client.WithSkipOnceRequestWaitRC(bo.GetCtx(), fallbackRC))
+		}
+		err = c.prewriteMutations(bo, c.mutations)
+	}
 
 	if err != nil {
 		if assertionFailed, ok := errors.Cause(err).(*tikverr.ErrAssertionFailed); ok {
@@ -1954,9 +1977,11 @@ func (c *twoPhaseCommitter) execute(ctx context.Context) (err error) {
 		}
 		c.commitTS = c.onePCCommitTS
 		c.txn.commitTS = c.commitTS
-		logutil.Logger(ctx).Debug("1PC protocol is used to commit this txn",
-			zap.Uint64("startTS", c.startTS), zap.Uint64("commitTS", c.commitTS),
-			zap.Uint64("session", c.sessionID))
+		if ce := logutil.Logger(ctx).Check(zap.DebugLevel, "1PC protocol is used to commit this txn"); ce != nil {
+			ce.Write(
+				zap.Uint64("startTS", c.startTS), zap.Uint64("commitTS", c.commitTS),
+				zap.Uint64("session", c.sessionID))
+		}
 		return nil
 	}
 
@@ -2098,6 +2123,232 @@ func (c *twoPhaseCommitter) commitTxn(ctx context.Context, commitDetail *util.Co
 	return nil
 }
 
+type localDirectPrewriteScratch struct {
+	req     client.LocalDirectPrewriteReq
+	resp    client.LocalDirectPrewriteResp
+	rcState client.LocalDirectGetRCState
+}
+
+var localDirectPrewriteScratchPool = sync.Pool{
+	New: func() any {
+		return new(localDirectPrewriteScratch)
+	},
+}
+
+func releaseLocalDirectPrewriteScratch(sc *localDirectPrewriteScratch) {
+	sc.req = client.LocalDirectPrewriteReq{}
+	sc.resp = client.LocalDirectPrewriteResp{}
+	sc.rcState = client.LocalDirectGetRCState{}
+	localDirectPrewriteScratchPool.Put(sc)
+}
+
+// tryLocalOnePCPrewriteDirect executes a single-region optimistic 1PC Prewrite
+// directly against an in-process embedded TiKV store without allocating
+// kvrpcpb.PrewriteRequest/Mutation/PrewriteResponse/Context structs or running
+// groupMutations / RegionRequestSender. Returning (false, fallbackRC, nil)
+// guarantees that nothing was committed and the caller can fall back to
+// prewriteMutations (skipping OnRequestWait once if fallbackRC.Active is true).
+func (c *twoPhaseCommitter) tryLocalOnePCPrewriteDirect(ctx context.Context, bo *retry.Backoffer) (bool, client.LocalDirectFallbackRC, error) {
+	// Note: c.resourceGroupTagger is intentionally NOT rejected here because TiDB
+	// unconditionally attaches a ResourceGroupTagger on every DML even when TopSQL
+	// is disabled; TiKV's build_fast_pb_context rejects the direct fast path whenever
+	// resource_metering::has_active_data_sinks() is true, falling back cleanly.
+	if !c.isOnePC() || c.isPessimistic || c.forUpdateTS != 0 ||
+		c.txn.isPipelined || c.hasSharedLocks || c.shouldWriteBinlog() || c.hasNoNeedCommitKeys ||
+		config.NextGen || kv.StoreLimit.Load() > 0 ||
+		c.diskFullOpt != kvrpcpb.DiskFullOpt_NotAllowedOnFull ||
+		c.txnSource != 0 || len(c.resourceGroupTag) != 0 ||
+		len(c.forUpdateTSConstraints) != 0 ||
+		c.txn.interceptor != nil || interceptor.GetRPCInterceptorFromCtx(ctx) != nil ||
+		ctx.Value(locate.RPCCancellerCtxKey{}) != nil ||
+		trace.IsCategoryEnabled(trace.CategoryKVRequest) ||
+		trace.IsCategoryEnabled(trace.CategoryTxn2PC) {
+		return false, client.LocalDirectFallbackRC{}, nil
+	}
+	rc := c.store.GetRegionCache()
+	if rc == nil || rc.GetAPIVersion() != kvrpcpb.APIVersion_V1 {
+		return false, client.LocalDirectFallbackRC{}, nil
+	}
+	n := c.mutations.Len()
+	if n == 0 || n > 4 {
+		return false, client.LocalDirectFallbackRC{}, nil
+	}
+	if c.txn.expectedPrevCommitTS != 0 && n != 1 {
+		return false, client.LocalDirectFallbackRC{}, nil
+	}
+	if span := opentracing.SpanFromContext(ctx); span != nil && span.Tracer() != nil {
+		return false, client.LocalDirectFallbackRC{}, nil
+	}
+	rawLocal := client.ResolveDirectLocalStore(c.store.GetTiKVClient())
+	directStore, ok := rawLocal.(client.LocalDirectPrewriteStore)
+	if !ok {
+		return false, client.LocalDirectFallbackRC{}, nil
+	}
+	primary := c.primary()
+	regionID, confVer, version, peerID, peerStoreID, peerRole, replicaNumber, storeAddr, accessLocation, startKey, endKey, ok :=
+		rc.TryGetCachedLocalLeaderForWrite(primary, directStore.IsLocal)
+	if !ok {
+		return false, client.LocalDirectFallbackRC{}, nil
+	}
+
+	sc := localDirectPrewriteScratchPool.Get().(*localDirectPrewriteScratch)
+	defer releaseLocalDirectPrewriteScratch(sc)
+	req := &sc.req
+	writeBytes := int64(len(primary))
+	reqSize := uint64(len(primary))
+	batchLimit := int(kv.TxnCommitBatchSize.Load())
+	batchSize := 0
+	for i := 0; i < n; i++ {
+		if c.mutations.IsPessimisticLock(i) || c.mutations.NeedConstraintCheckInPrewrite(i) {
+			return false, client.LocalDirectFallbackRC{}, nil
+		}
+		k := c.mutations.GetKey(i)
+		if i > 0 || !bytes.Equal(k, primary) {
+			if len(startKey) > 0 && bytes.Compare(k, startKey) < 0 {
+				return false, client.LocalDirectFallbackRC{}, nil
+			}
+			if len(endKey) > 0 && bytes.Compare(k, endKey) >= 0 {
+				return false, client.LocalDirectFallbackRC{}, nil
+			}
+		}
+		op := c.mutations.GetOp(i)
+		switch op {
+		case kvrpcpb.Op_Put, kvrpcpb.Op_Del, kvrpcpb.Op_Lock, kvrpcpb.Op_Insert, kvrpcpb.Op_CheckNotExists:
+		default:
+			return false, client.LocalDirectFallbackRC{}, nil
+		}
+		assertion := kvrpcpb.Assertion_None
+		if c.mutations.IsAssertExists(i) {
+			assertion = kvrpcpb.Assertion_Exist
+		}
+		if c.mutations.IsAssertNotExist(i) {
+			assertion = kvrpcpb.Assertion_NotExist
+		}
+		v := c.mutations.GetValue(i)
+		if i > 0 && batchLimit > 0 && batchSize >= batchLimit {
+			return false, client.LocalDirectFallbackRC{}, nil
+		}
+		batchSize += len(k) + len(v)
+		req.Mutations[i] = client.LocalDirectPrewriteMutation{
+			Op:        int32(op),
+			Assertion: int32(assertion),
+			Key:       k,
+			Value:     v,
+		}
+		writeBytes += int64(len(k)) + int64(len(v))
+		reqSize += uint64(len(k) + len(v))
+	}
+
+	if err := bo.CheckKilled(); err != nil {
+		return true, client.LocalDirectFallbackRC{}, err
+	}
+
+	c.mu.Lock()
+	minCommitTS := c.minCommitTSMgr.get()
+	c.mu.Unlock()
+	if c.startTS >= minCommitTS {
+		minCommitTS = c.startTS + 1
+	}
+
+	req.ClusterID = rc.ClusterID()
+	req.RegionID = regionID
+	req.EpochConfVer = confVer
+	req.EpochVersion = version
+	req.PeerID = peerID
+	req.PeerStoreID = peerStoreID
+	req.PeerRole = peerRole
+	req.MaxExecutionDurationMs = uint64(client.MaxWriteExecutionTime.Milliseconds())
+	req.Priority = int32(c.priority)
+	req.RequestOrigin = int32(tikvrpc.GetDefaultRequestOrigin())
+	req.SyncLog = c.syncLog
+	req.RequestSource = c.txn.GetRequestSource()
+	req.ResourceGroupName = c.resourceGroupName
+	req.MutationsLen = n
+	req.PrimaryLock = primary
+	req.StartVersion = c.startTS
+	req.LockTTL = c.lockTTL
+	req.TxnSize = uint64(n)
+	req.MinCommitTS = minCommitTS
+	req.MaxCommitTS = c.maxCommitTS
+	req.ExpectedPrevCommitTS = c.txn.expectedPrevCommitTS
+	req.AssertionLevel = int32(c.txn.assertionLevel)
+
+	rcState := &sc.rcState
+	if err := client.BeginLocalDirectPrewriteRC(bo.GetCtx(), req, writeBytes, replicaNumber, reqSize, accessLocation, rcState); err != nil {
+		return true, client.LocalDirectFallbackRC{}, err
+	}
+	if err := bo.GetCtx().Err(); err != nil {
+		return true, client.LocalDirectFallbackRC{}, errors.WithStack(err)
+	}
+
+	reqBegin := time.Now()
+	resp := &sc.resp
+	handled, err := directStore.CallPrewriteDirectSync(bo.GetCtx(), req, resp)
+	if !handled {
+		return false, rcState.FallbackRC(), nil
+	}
+	if err != nil {
+		if errors.Is(err, client.ErrLocalStoreUnavailable) {
+			client.RecordLocalDirectCmdFallback(tikvrpc.CmdPrewrite)
+			return false, rcState.FallbackRC(), nil
+		}
+		client.RecordLocalDirectCmdErr(tikvrpc.CmdPrewrite)
+		// Once submitted to local Raft, any error (including caller context
+		// cancel/timeout) leaves the 1PC outcome undetermined.
+		if atomic.LoadUint32(&c.prewriteCancelled) == 0 {
+			c.setUndeterminedErr(err)
+		}
+		return true, client.LocalDirectFallbackRC{}, err
+	}
+	if !resp.HasConflict && resp.OnePcCommitTS == 0 {
+		return false, rcState.FallbackRC(), nil
+	}
+
+	reqDuration := time.Since(reqBegin)
+	client.RecordLocalDirectCmdOK(tikvrpc.CmdPrewrite, reqDuration)
+	if stmtExec := bo.GetCtx().Value(util.ExecDetailsKey); stmtExec != nil {
+		if execDetails, ok := stmtExec.(*util.ExecDetails); ok {
+			atomic.AddInt64(&execDetails.WaitKVRespDuration, int64(reqDuration))
+		}
+	}
+	_ = client.EndLocalDirectPrewriteRC(bo.GetCtx(), rcState, resp)
+
+	c.prewriteTotalReqNum = 1
+	cd := c.getDetail()
+	atomic.AddInt32(&cd.PrewriteRegionNum, 1)
+
+	if resp.HasConflict {
+		return true, client.LocalDirectFallbackRC{}, tikverr.NewErrWriteConflict(&kvrpcpb.WriteConflict{
+			StartTs:          resp.ConflictStartTS,
+			ConflictTs:       resp.ConflictTS,
+			Key:              resp.ConflictKey,
+			Primary:          resp.ConflictPrimary,
+			ConflictCommitTs: resp.ConflictCommitTS,
+			Reason:           kvrpcpb.WriteConflict_Reason(resp.ConflictReason),
+		})
+	}
+
+	if c.txn.isInternal() {
+		metrics.TxnRegionsNumHistogramPrewriteInternal.Observe(1)
+	} else {
+		metrics.TxnRegionsNumHistogramPrewrite.Observe(1)
+	}
+	cd.MergePrewriteDirectDetails(
+		reqDuration,
+		regionID,
+		storeAddr,
+		resp.ProcessWallTimeNs,
+		resp.WaitWallTimeNs,
+		resp.TotalRPCWallTimeNs,
+		resp.GetSnapshotNanos,
+		resp.TotalVersions,
+		resp.ProcessedVersions,
+		resp.ProcessedVersionsSize,
+	)
+	c.onePCCommitTS = resp.OnePcCommitTS
+	return true, client.LocalDirectFallbackRC{}, nil
+}
+
 func (c *twoPhaseCommitter) stripNoNeedCommitKeys() {
 	if !c.hasNoNeedCommitKeys {
 		return
@@ -2170,11 +2421,13 @@ func (c *twoPhaseCommitter) calculateMaxCommitTS(ctx context.Context) error {
 
 	safeWindow := config.GetGlobalConfig().TiKVClient.AsyncCommit.SafeWindow
 	maxCommitTS := oracle.ComposeTS(int64(safeWindow/time.Millisecond), 0) + currentTS
-	logutil.BgLogger().Debug("calculate MaxCommitTS",
-		zap.Time("startTime", c.txn.startTime),
-		zap.Duration("safeWindow", safeWindow),
-		zap.Uint64("startTS", c.startTS),
-		zap.Uint64("maxCommitTS", maxCommitTS))
+	if ce := logutil.BgLogger().Check(zap.DebugLevel, "calculate MaxCommitTS"); ce != nil {
+		ce.Write(
+			zap.Time("startTime", c.txn.startTime),
+			zap.Duration("safeWindow", safeWindow),
+			zap.Uint64("startTS", c.startTS),
+			zap.Uint64("maxCommitTS", maxCommitTS))
+	}
 
 	c.maxCommitTS = maxCommitTS
 	return nil

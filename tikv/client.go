@@ -68,6 +68,32 @@ type LocalStore = client.LocalStore
 // store's health feedback. See client.LocalHealthReporter.
 type LocalHealthReporter = client.LocalHealthReporter
 
+// LocalCmdCaller is optionally implemented by a LocalStore to dispatch fast
+// commands synchronously. See client.LocalCmdCaller.
+type LocalCmdCaller = client.LocalCmdCaller
+
+// LocalFastSyncStore is optionally implemented by a LocalStore to execute point
+// Get/BatchGet/PessimisticLock calls without protobuf marshaling.
+type LocalFastSyncStore = client.LocalFastSyncStore
+
+// LocalFastCopSyncStore is optionally implemented by a LocalStore to execute
+// unary DAG Coprocessor calls without outer protobuf marshaling.
+type LocalFastCopSyncStore = client.LocalFastCopSyncStore
+
+// LocalDirectGetReq, LocalDirectGetResp, and LocalDirectGetStore allow
+// KVSnapshot.Get to call an embedded local store without protobuf wrappers.
+type LocalDirectGetReq = client.LocalDirectGetReq
+type LocalDirectGetResp = client.LocalDirectGetResp
+type LocalDirectGetStore = client.LocalDirectGetStore
+
+// LocalDirectPrewriteMutation, LocalDirectPrewriteReq, LocalDirectPrewriteResp,
+// and LocalDirectPrewriteStore allow twoPhaseCommitter to execute optimistic
+// 1PC Prewrite directly without protobuf wrappers.
+type LocalDirectPrewriteMutation = client.LocalDirectPrewriteMutation
+type LocalDirectPrewriteReq = client.LocalDirectPrewriteReq
+type LocalDirectPrewriteResp = client.LocalDirectPrewriteResp
+type LocalDirectPrewriteStore = client.LocalDirectPrewriteStore
+
 // ErrLocalStoreUnavailable tells the client to fall back to gRPC.
 var ErrLocalStoreUnavailable = client.ErrLocalStoreUnavailable
 
@@ -81,6 +107,12 @@ func WithLocalStore(store LocalStore) ClientOpt {
 // before creating the KV store.
 func SetDefaultLocalStore(store LocalStore) {
 	client.SetDefaultLocalStore(store)
+}
+
+// HasDefaultLocalStore reports whether a process-wide embedded local store is
+// registered.
+func HasDefaultLocalStore() bool {
+	return client.HasDefaultLocalStore()
 }
 
 // Timeout durations.

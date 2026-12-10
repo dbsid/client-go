@@ -235,6 +235,41 @@ func (cd *CommitDetails) MergePrewriteReqDetails(reqDuration time.Duration, regi
 	}
 }
 
+// MergePrewriteDirectDetails merges flat local 1PC prewrite stats into CommitDetails
+// without allocating intermediate kvproto ExecDetailsV2 structs.
+func (cd *CommitDetails) MergePrewriteDirectDetails(
+	reqDuration time.Duration,
+	regionID uint64,
+	addr string,
+	processNs, waitNs, totalRPCNs, getSnapshotNs, totalKeys, processedKeys, processedKeysSize uint64,
+) {
+	if cd == nil {
+		return
+	}
+	cd.Mu.Lock()
+	defer cd.Mu.Unlock()
+	if reqDuration > cd.Mu.SlowestPrewrite.ReqTotalTime {
+		td := &TimeDetail{
+			ProcessTime:      time.Duration(processNs),
+			WaitTime:         time.Duration(waitNs),
+			TotalRPCWallTime: time.Duration(totalRPCNs),
+		}
+		sd := &ScanDetail{
+			TotalKeys:           int64(totalKeys),
+			ProcessedKeys:       int64(processedKeys),
+			ProcessedKeysSize:   int64(processedKeysSize),
+			GetSnapshotDuration: time.Duration(getSnapshotNs),
+		}
+		cd.Mu.SlowestPrewrite.ReqTotalTime = reqDuration
+		cd.Mu.SlowestPrewrite.Region = regionID
+		cd.Mu.SlowestPrewrite.StoreAddr = addr
+		cd.Mu.SlowestPrewrite.ExecDetails = TiKVExecDetails{
+			TimeDetail: td,
+			ScanDetail: sd,
+		}
+	}
+}
+
 // MergeCommitReqDetails merges commit related ExecDetailsV2 into the current CommitDetails.
 func (cd *CommitDetails) MergeCommitReqDetails(reqDuration time.Duration, regionID uint64, addr string, execDetails *kvrpcpb.ExecDetailsV2) {
 	if cd == nil {

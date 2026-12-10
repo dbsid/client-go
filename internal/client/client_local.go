@@ -17,13 +17,17 @@ package client
 import (
 	"context"
 	"runtime/trace"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/opentracing/opentracing-go"
+	"github.com/pingcap/kvproto/pkg/coprocessor"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/kvproto/pkg/tikvpb"
 	"github.com/pkg/errors"
+	"github.com/prometheus/client_golang/prometheus"
+	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/internal/resourcecontrol"
 	"github.com/tikv/client-go/v2/metrics"
 	"github.com/tikv/client-go/v2/tikvrpc"
@@ -63,6 +67,175 @@ type LocalStore interface {
 // as it does for feedback that arrives on a gRPC stream.
 type LocalHealthReporter interface {
 	HealthFeedback() (feedback *kvrpcpb.HealthFeedback, interval time.Duration, err error)
+}
+
+// LocalCmdCaller is an optional interface implemented by a LocalStore that
+// dispatches fast point/in-memory commands synchronously on the caller thread
+// while submitting slower commands asynchronously.
+type LocalCmdCaller interface {
+	CallWithCmd(ctx context.Context, req []byte, cmdType tikvrpc.CmdType, resp *tikvpb.BatchCommandsResponse_Response, timeout time.Duration) error
+}
+
+// LocalFastSyncStore is an optional interface implemented by a LocalStore that
+// executes common point Get, BatchGet, and single/multi-key PessimisticLock
+// calls directly over a flat C ABI without protobuf serialization on the happy
+// path. Returning handled == false (with err == nil) or ErrLocalStoreUnavailable
+// must guarantee that no side effects occurred and neither reqCtx nor req was
+// mutated so the caller can safely fall back.
+type LocalFastSyncStore interface {
+	CallGetSync(ctx context.Context, reqCtx *kvrpcpb.Context, req *kvrpcpb.GetRequest) (resp *kvrpcpb.GetResponse, handled bool, err error)
+	CallBatchGetSync(ctx context.Context, reqCtx *kvrpcpb.Context, req *kvrpcpb.BatchGetRequest) (resp *kvrpcpb.BatchGetResponse, handled bool, err error)
+	CallPessimisticLockSync(ctx context.Context, reqCtx *kvrpcpb.Context, req *kvrpcpb.PessimisticLockRequest) (resp *kvrpcpb.PessimisticLockResponse, handled bool, err error)
+}
+
+// LocalFastCopSyncStore is an optional interface implemented by a LocalStore
+// that executes unary DAG Coprocessor calls synchronously without outer
+// protobuf serialization. Returning handled == false (with err == nil) or
+// ErrLocalStoreUnavailable must leave no side effects.
+type LocalFastCopSyncStore interface {
+	CallCopSync(ctx context.Context, reqCtx *kvrpcpb.Context, req *coprocessor.Request) (resp *coprocessor.Response, handled bool, err error)
+}
+
+// LocalDirectGetReq is a flat, stack-allocatable request for direct local
+// synchronous point Get calls bypassing RegionRequestSender and protobuf structs.
+type LocalDirectGetReq struct {
+	ClusterID              uint64
+	RegionID               uint64
+	EpochConfVer           uint64
+	EpochVersion           uint64
+	PeerID                 uint64
+	PeerStoreID            uint64
+	PeerRole               int32
+	MaxExecutionDurationMs uint64
+	OverridePriority       uint64
+	PenaltyTotalCpuTimeMs  float64
+	PenaltyWriteBytes      float64
+	TaskID                 uint64
+	ResolvedLocks          [4]uint64
+	ResolvedLocksLen       uint8
+	Priority               int32
+	IsolationLevel         int32
+	RequestOrigin          int32
+	BusyThresholdMs        uint32
+	NotFillCache           bool
+	RecordTimeStat         bool
+	RecordScanStat         bool
+	RequestSource          string
+	ResourceGroupName      string
+	Key                    []byte
+	Version                uint64
+	NeedCommitTS           bool
+}
+
+// LocalDirectGetResp is a flat, stack-allocatable response for direct local
+// synchronous point Get calls.
+type LocalDirectGetResp struct {
+	Value                 []byte
+	ValueBuf              []byte
+	CommitTS              uint64
+	NotFound              bool
+	TotalRPCWallTimeNs    uint64
+	ProcessWallTimeNs     uint64
+	WaitWallTimeNs        uint64
+	GetSnapshotNanos      uint64
+	TotalVersions         uint64
+	ProcessedVersions     uint64
+	ProcessedVersionsSize uint64
+}
+
+// LocalDirectGetStore is an optional interface implemented by a LocalStore
+// that executes point Get directly from flat structs without protobuf wrappers.
+type LocalDirectGetStore interface {
+	LocalStore
+	CallGetDirectSync(ctx context.Context, req *LocalDirectGetReq, resp *LocalDirectGetResp) (handled bool, err error)
+}
+
+// LocalDirectPrewriteMutation is a flat mutation for direct local 1PC Prewrite.
+type LocalDirectPrewriteMutation struct {
+	Op        int32
+	Assertion int32
+	Key       []byte
+	Value     []byte
+}
+
+// LocalDirectPrewriteReq is a flat, stack-allocatable request for direct local
+// synchronous optimistic 1PC Prewrite calls bypassing RegionRequestSender and
+// protobuf structs.
+type LocalDirectPrewriteReq struct {
+	ClusterID              uint64
+	RegionID               uint64
+	EpochConfVer           uint64
+	EpochVersion           uint64
+	PeerID                 uint64
+	PeerStoreID            uint64
+	PeerRole               int32
+	MaxExecutionDurationMs uint64
+	OverridePriority       uint64
+	PenaltyTotalCpuTimeMs  float64
+	PenaltyWriteBytes      float64
+	Priority               int32
+	RequestOrigin          int32
+	SyncLog                bool
+	RequestSource          string
+	ResourceGroupName      string
+	Mutations              [4]LocalDirectPrewriteMutation
+	MutationsLen           int
+	PrimaryLock            []byte
+	StartVersion           uint64
+	LockTTL                uint64
+	TxnSize                uint64
+	MinCommitTS            uint64
+	MaxCommitTS            uint64
+	ExpectedPrevCommitTS   uint64
+	AssertionLevel         int32
+	SkipConstraintCheck    bool
+}
+
+// LocalDirectPrewriteResp is a flat, stack-allocatable response for direct
+// local synchronous optimistic 1PC Prewrite calls.
+type LocalDirectPrewriteResp struct {
+	OnePcCommitTS         uint64
+	HasConflict           bool
+	ConflictStartTS       uint64
+	ConflictTS            uint64
+	ConflictCommitTS      uint64
+	ConflictReason        int32
+	ConflictKey           []byte
+	ConflictPrimary       []byte
+	TotalRPCWallTimeNs    uint64
+	ProcessWallTimeNs     uint64
+	WaitWallTimeNs        uint64
+	GetSnapshotNanos      uint64
+	TotalVersions         uint64
+	ProcessedVersions     uint64
+	ProcessedVersionsSize uint64
+}
+
+// LocalDirectPrewriteStore is an optional interface implemented by a LocalStore
+// that executes optimistic 1PC Prewrite directly from flat structs without
+// protobuf wrappers. Returning handled == false (with err == nil) must
+// guarantee that nothing was committed.
+type LocalDirectPrewriteStore interface {
+	LocalStore
+	CallPrewriteDirectSync(ctx context.Context, req *LocalDirectPrewriteReq, resp *LocalDirectPrewriteResp) (handled bool, err error)
+}
+
+// RecordLocalDirectCmdOK observes local command metrics for a direct fast call.
+func RecordLocalDirectCmdOK(cmd tikvrpc.CmdType, elapsed time.Duration) {
+	m := getLocalCmdMetric(cmd)
+	m.ok.Inc()
+	m.dur.Observe(elapsed.Seconds())
+}
+
+// RecordLocalDirectCmdErr observes a failed direct local command.
+func RecordLocalDirectCmdErr(cmd tikvrpc.CmdType) {
+	getLocalCmdMetric(cmd).err.Inc()
+}
+
+// RecordLocalDirectCmdFallback observes a direct local command that fell back
+// because the local store reported ErrLocalStoreUnavailable.
+func RecordLocalDirectCmdFallback(cmd tikvrpc.CmdType) {
+	getLocalCmdMetric(cmd).fallback.Inc()
 }
 
 // localFeedbackRetry is the wait before asking again when the store has no
@@ -118,8 +291,8 @@ func (c *RPCClient) maybeLocalHealthFeedback(store LocalStore, cmd tikvrpc.CmdTy
 		return
 	}
 	at := &c.option.localFeedbackAt
-	now := time.Now().UnixNano()
 	next := at.Load()
+	now := time.Now().UnixNano()
 	if cmd != tikvrpc.CmdGetHealthFeedback &&
 		(now < next || !at.CompareAndSwap(next, now+int64(localFeedbackRetry))) {
 		return
@@ -152,6 +325,20 @@ func SetDefaultLocalStore(store LocalStore) {
 	defaultLocalStore.Store(&localStoreHolder{store: store})
 }
 
+// HasDefaultLocalStore reports whether a process-wide embedded local store is
+// registered.
+func HasDefaultLocalStore() bool {
+	return defaultLocalStore.Load() != nil
+}
+
+// GetDefaultLocalStore returns the process-wide embedded local store, or nil.
+func GetDefaultLocalStore() LocalStore {
+	if h := defaultLocalStore.Load(); h != nil {
+		return h.store
+	}
+	return nil
+}
+
 // WithLocalStore sets the in-process store of the client. It overrides the
 // process-wide default.
 func WithLocalStore(store LocalStore) Opt {
@@ -159,6 +346,30 @@ func WithLocalStore(store LocalStore) Opt {
 		c.localStore = store
 		c.localStoreSet = true
 	}
+}
+
+// DirectLocalStore returns the in-process LocalStore configured on this
+// RPCClient, honoring WithLocalStore (including WithLocalStore(nil)) over the
+// process-wide default.
+func (c *RPCClient) DirectLocalStore() LocalStore {
+	if c == nil {
+		return nil
+	}
+	if c.option != nil && c.option.localStoreSet {
+		return c.option.localStore
+	}
+	return GetDefaultLocalStore()
+}
+
+// ResolveDirectLocalStore returns the LocalStore bound to cli when cli is a
+// standard RPCClient (optionally wrapped by interceptedClient). Arbitrary
+// custom or mock Client implementations return nil so direct calls never bypass
+// custom transport/mock wrappers.
+func ResolveDirectLocalStore(cli Client) LocalStore {
+	if provider, ok := cli.(interface{ DirectLocalStore() LocalStore }); ok {
+		return provider.DirectLocalStore()
+	}
+	return nil
 }
 
 func (c *RPCClient) localStoreFor(addr string, req *tikvrpc.Request) LocalStore {
@@ -183,6 +394,62 @@ const (
 	localResultUnavailable = "fallback"
 )
 
+type localCmdMetric struct {
+	counterVec *prometheus.CounterVec
+	durVec     *prometheus.HistogramVec
+	ok         prometheus.Counter
+	err        prometheus.Counter
+	fallback   prometheus.Counter
+	dur        prometheus.Observer
+}
+
+var (
+	localCmdMetricsFast [64]atomic.Pointer[localCmdMetric]
+	localCopCmdMetric   atomic.Pointer[localCmdMetric]
+	localCmdMetrics     sync.Map // map[tikvrpc.CmdType]*localCmdMetric
+)
+
+func getLocalCmdMetric(cmdType tikvrpc.CmdType) *localCmdMetric {
+	counterVec := metrics.TiKVLocalRequestCounter
+	durVec := metrics.TiKVLocalRequestDuration
+	if cmdType == tikvrpc.CmdCop {
+		if m := localCopCmdMetric.Load(); m != nil && m.counterVec == counterVec && m.durVec == durVec {
+			return m
+		}
+	} else if int(cmdType) < len(localCmdMetricsFast) {
+		if m := localCmdMetricsFast[cmdType].Load(); m != nil && m.counterVec == counterVec && m.durVec == durVec {
+			return m
+		}
+	}
+	if v, ok := localCmdMetrics.Load(cmdType); ok {
+		m := v.(*localCmdMetric)
+		if m.counterVec == counterVec && m.durVec == durVec {
+			if cmdType == tikvrpc.CmdCop {
+				localCopCmdMetric.Store(m)
+			} else if int(cmdType) < len(localCmdMetricsFast) {
+				localCmdMetricsFast[cmdType].Store(m)
+			}
+			return m
+		}
+	}
+	label := cmdType.String()
+	m := &localCmdMetric{
+		counterVec: counterVec,
+		durVec:     durVec,
+		ok:         counterVec.WithLabelValues(label, localResultOK),
+		err:        counterVec.WithLabelValues(label, localResultErr),
+		fallback:   counterVec.WithLabelValues(label, localResultUnavailable),
+		dur:        durVec.WithLabelValues(label),
+	}
+	localCmdMetrics.Store(cmdType, m)
+	if cmdType == tikvrpc.CmdCop {
+		localCopCmdMetric.Store(m)
+	} else if int(cmdType) < len(localCmdMetricsFast) {
+		localCmdMetricsFast[cmdType].Store(m)
+	}
+	return m
+}
+
 // callLocal executes req through the local store. When the store asks for
 // fallback, req stays encoded and intact so the caller can send the same
 // request through gRPC.
@@ -203,10 +470,14 @@ func callLocal(
 	}
 	start := time.Now()
 	resp = &tikvpb.BatchCommandsResponse_Response{}
-	err = store.Call(ctx, payload, resp, timeout)
-	label := cmdType.String()
+	if cc, ok := store.(LocalCmdCaller); ok {
+		err = cc.CallWithCmd(ctx, payload, cmdType, resp, timeout)
+	} else {
+		err = store.Call(ctx, payload, resp, timeout)
+	}
+	m := getLocalCmdMetric(cmdType)
 	if errors.Is(err, ErrLocalStoreUnavailable) {
-		metrics.TiKVLocalRequestCounter.WithLabelValues(label, localResultUnavailable).Inc()
+		m.fallback.Inc()
 		return nil, true, nil
 	}
 	if encoded != nil {
@@ -214,11 +485,11 @@ func callLocal(
 		encoded.data = nil
 	}
 	if err != nil {
-		metrics.TiKVLocalRequestCounter.WithLabelValues(label, localResultErr).Inc()
+		m.err.Inc()
 		return nil, false, err
 	}
-	metrics.TiKVLocalRequestCounter.WithLabelValues(label, localResultOK).Inc()
-	metrics.TiKVLocalRequestDuration.WithLabelValues(label).Observe(time.Since(start).Seconds())
+	m.ok.Inc()
+	m.dur.Observe(time.Since(start).Seconds())
 	return resp, false, nil
 }
 
@@ -236,6 +507,170 @@ func sendLocalRequest(
 	}
 	r, err := tikvrpc.FromBatchCommandsResponse(resp)
 	return r, false, err
+}
+
+type localFastStatus uint8
+
+const (
+	localFastMiss localFastStatus = iota
+	localFastHandled
+	localFastFallbackGRPC
+)
+
+// sendRequestLocalFast tries the zero-protobuf synchronous C ABI before
+// tikvrpc.AttachContext allocates a context copy on the request. Note that
+// req.<SubReq>.Context is not populated when handled synchronously on this path.
+func (c *RPCClient) sendRequestLocalFast(
+	ctx context.Context,
+	spanRPC opentracing.Span,
+	addr string,
+	req *tikvrpc.Request,
+	timeout time.Duration,
+	hasTimeout bool,
+	traceRegionStarted bool,
+) (resp *tikvrpc.Response, status localFastStatus, err error) {
+	switch req.Type {
+	case tikvrpc.CmdGet, tikvrpc.CmdBatchGet, tikvrpc.CmdPessimisticLock, tikvrpc.CmdCop:
+	default:
+		return nil, localFastMiss, nil
+	}
+	store := c.localStoreFor(addr, req)
+	if store == nil {
+		return nil, localFastMiss, nil
+	}
+	if c.closed.Load() {
+		return nil, localFastHandled, errors.Errorf("rpcClient is closed")
+	}
+	if hasTimeout && timeout <= 0 {
+		getLocalCmdMetric(req.Type).err.Inc()
+		return nil, localFastHandled, errors.WithStack(context.DeadlineExceeded)
+	}
+	var (
+		copFast LocalFastCopSyncStore
+		fast    LocalFastSyncStore
+	)
+	switch req.Type {
+	case tikvrpc.CmdCop:
+		var ok bool
+		copFast, ok = store.(LocalFastCopSyncStore)
+		if !ok {
+			return nil, localFastMiss, nil
+		}
+	default:
+		var ok bool
+		fast, ok = store.(LocalFastSyncStore)
+		if !ok {
+			return nil, localFastMiss, nil
+		}
+	}
+	if err = ctx.Err(); err != nil {
+		getLocalCmdMetric(req.Type).err.Inc()
+		return nil, localFastHandled, errors.WithStack(err)
+	}
+	effectiveTimeout := timeout
+	if deadline, ok := ctx.Deadline(); ok {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			getLocalCmdMetric(req.Type).err.Inc()
+			return nil, localFastHandled, errors.WithStack(context.DeadlineExceeded)
+		}
+		if !hasTimeout || rem < effectiveTimeout {
+			effectiveTimeout = rem
+			hasTimeout = true
+		}
+	}
+	if req.Context.RequestOrigin == kvrpcpb.RequestOrigin_RequestOriginUnknown {
+		req.Context.RequestOrigin = tikvrpc.GetDefaultRequestOrigin()
+	}
+	reqCtx := &req.Context
+	var reqCtxCopy kvrpcpb.Context
+	if hasTimeout {
+		timeoutMs := uint64((effectiveTimeout + time.Millisecond - 1) / time.Millisecond)
+		if timeoutMs == 0 {
+			timeoutMs = 1
+		}
+		if reqCtx.MaxExecutionDurationMs == 0 || timeoutMs < reqCtx.MaxExecutionDurationMs {
+			reqCtxCopy = *reqCtx
+			reqCtxCopy.MaxExecutionDurationMs = timeoutMs
+			reqCtx = &reqCtxCopy
+		}
+	}
+	if !traceRegionStarted && trace.IsEnabled() {
+		defer trace.StartRegion(ctx, req.Type.String()).End()
+	}
+	start := time.Now()
+	var (
+		rpcResp *tikvrpc.Response
+		handled bool
+	)
+	switch req.Type {
+	case tikvrpc.CmdCop:
+		var copResp *coprocessor.Response
+		copResp, handled, err = copFast.CallCopSync(ctx, reqCtx, req.Cop())
+		if err == nil && handled {
+			if copResp == nil {
+				err = errors.WithStack(tikverr.ErrBodyMissing)
+			} else {
+				rpcResp = &tikvrpc.Response{Resp: copResp}
+			}
+		}
+	case tikvrpc.CmdGet:
+		var getResp *kvrpcpb.GetResponse
+		getResp, handled, err = fast.CallGetSync(ctx, reqCtx, req.Get())
+		if err == nil && handled {
+			if getResp == nil {
+				err = errors.WithStack(tikverr.ErrBodyMissing)
+			} else {
+				rpcResp = &tikvrpc.Response{Resp: getResp}
+			}
+		}
+	case tikvrpc.CmdBatchGet:
+		var bgResp *kvrpcpb.BatchGetResponse
+		bgResp, handled, err = fast.CallBatchGetSync(ctx, reqCtx, req.BatchGet())
+		if err == nil && handled {
+			if bgResp == nil {
+				err = errors.WithStack(tikverr.ErrBodyMissing)
+			} else {
+				rpcResp = &tikvrpc.Response{Resp: bgResp}
+			}
+		}
+	case tikvrpc.CmdPessimisticLock:
+		var lockResp *kvrpcpb.PessimisticLockResponse
+		lockResp, handled, err = fast.CallPessimisticLockSync(ctx, reqCtx, req.PessimisticLock())
+		if err == nil && handled {
+			if lockResp == nil {
+				err = errors.WithStack(tikverr.ErrBodyMissing)
+			} else {
+				rpcResp = &tikvrpc.Response{Resp: lockResp}
+			}
+		}
+	}
+	if err != nil {
+		m := getLocalCmdMetric(req.Type)
+		if errors.Is(err, ErrLocalStoreUnavailable) {
+			m.fallback.Inc()
+			return nil, localFastFallbackGRPC, nil
+		}
+		c.maybeLocalHealthFeedback(store, req.Type, nil)
+		m.err.Inc()
+		return nil, localFastHandled, err
+	}
+	if !handled {
+		return nil, localFastMiss, nil
+	}
+	m := getLocalCmdMetric(req.Type)
+	c.maybeLocalHealthFeedback(store, req.Type, rpcResp)
+	m.ok.Inc()
+	m.dur.Observe(time.Since(start).Seconds())
+	if rpcResp != nil && !resourcecontrol.ShouldBypass(req) {
+		collectRUV2FromExecDetails(ctx, rpcResp.GetExecDetailsV2())
+	}
+	if spanRPC != nil && util.TraceExecDetailsEnabled(ctx) {
+		if si := buildSpanInfoFromResp(rpcResp); si != nil {
+			si.addTo(spanRPC, start)
+		}
+	}
+	return rpcResp, localFastHandled, nil
 }
 
 // sendRequestLocal serves req from the in-process store. ok is false when
@@ -261,12 +696,18 @@ func (c *RPCClient) sendRequestLocal(
 	if c.closed.Load() {
 		return nil, true, errors.Errorf("rpcClient is closed")
 	}
+	if trace.IsEnabled() {
+		defer trace.StartRegion(ctx, req.Type.String()).End()
+	}
+	var start time.Time
+	needSpanInfo := spanRPC != nil && util.TraceExecDetailsEnabled(ctx)
 	batchReq := req.ToBatchCommandsRequest()
 	if batchReq == nil {
 		return nil, false, nil
 	}
-	start := time.Now()
-	defer trace.StartRegion(ctx, req.Type.String()).End()
+	if needSpanInfo {
+		start = time.Now()
+	}
 	resp, fallback, err := sendLocalRequest(ctx, store, batchReq, req.Type, timeout)
 	if fallback {
 		// RPCClient.sendRequest builds a fresh BatchCommandsRequest for gRPC,
@@ -277,10 +718,10 @@ func (c *RPCClient) sendRequestLocal(
 	if err == nil {
 		c.maybeLocalHealthFeedback(store, req.Type, resp)
 	}
-	if resp != nil && !resourcecontrol.MakeRequestInfo(req).Bypass() {
+	if resp != nil && !resourcecontrol.ShouldBypass(req) {
 		collectRUV2FromExecDetails(ctx, resp.GetExecDetailsV2())
 	}
-	if spanRPC != nil && util.TraceExecDetailsEnabled(ctx) {
+	if needSpanInfo {
 		if si := buildSpanInfoFromResp(resp); si != nil {
 			si.addTo(spanRPC, start)
 		}
@@ -311,7 +752,9 @@ func (c *RPCClient) sendRequestAsyncLocal(
 		if spanRPC != nil {
 			spanRPC.Finish()
 		}
-		regionRPC.End()
+		if regionRPC != nil {
+			regionRPC.End()
+		}
 	}
 	if c.closed.Load() {
 		finishTrace()
@@ -352,7 +795,7 @@ func (c *RPCClient) sendRequestAsyncLocal(
 			observeBatchRequestCompletion(entry, err)
 			sm.updateRPCMetrics(req, resp, elapsed)
 		}
-		if resp != nil && !resourcecontrol.MakeRequestInfo(req).Bypass() {
+		if resp != nil && !resourcecontrol.ShouldBypass(req) {
 			collectRUV2FromExecDetails(ctx, resp.GetExecDetailsV2())
 		}
 		if spanRPC != nil {
@@ -363,7 +806,9 @@ func (c *RPCClient) sendRequestAsyncLocal(
 			}
 			spanRPC.Finish()
 		}
-		regionRPC.End()
+		if regionRPC != nil {
+			regionRPC.End()
+		}
 		if useCodec && err == nil {
 			resp, err = c.option.codec.DecodeResponse(req, resp)
 		}

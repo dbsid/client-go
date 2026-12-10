@@ -72,3 +72,33 @@ func (s *TSSet) GetAll() []uint64 {
 	}
 	return ret
 }
+
+// IsEmpty reports whether the set contains no timestamps without allocating.
+func (s *TSSet) IsEmpty() bool {
+	s.RLock()
+	empty := len(s.m) == 0
+	s.RUnlock()
+	return empty
+}
+
+// CopyInto copies all timestamps into dst without allocating. Returns (n, true)
+// when all entries fit in dst, or (0, false) if len(s.m) > len(dst).
+func (s *TSSet) CopyInto(dst []uint64) (int, bool) {
+	s.RLock()
+	n := len(s.m)
+	if n == 0 {
+		s.RUnlock()
+		return 0, true
+	}
+	if n > len(dst) {
+		s.RUnlock()
+		return 0, false
+	}
+	i := 0
+	for ts := range s.m {
+		dst[i] = ts
+		i++
+	}
+	s.RUnlock()
+	return i, true
+}
