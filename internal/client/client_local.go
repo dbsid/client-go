@@ -40,6 +40,46 @@ import (
 // client then sends the request through gRPC instead.
 var ErrLocalStoreUnavailable = errors.New("local store is unavailable")
 
+// LocalPreSubmitError wraps an error returned by a LocalDirectPrewriteStore
+// before submitting the 1PC write to local Raft (for example pre-submit
+// context cancellation or deadline expiry). Callers unwrap it so the
+// transaction is NOT marked ErrResultUndetermined when nothing was submitted.
+type LocalPreSubmitError struct {
+	Err error
+}
+
+func (e *LocalPreSubmitError) Error() string {
+	if e == nil || e.Err == nil {
+		return "local prewrite aborted before submission"
+	}
+	return e.Err.Error()
+}
+
+func (e *LocalPreSubmitError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// WrapLocalPreSubmitError marks err as occurring prior to Raft submission.
+func WrapLocalPreSubmitError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &LocalPreSubmitError{Err: err}
+}
+
+// UnwrapLocalPreSubmitError returns the underlying error if err occurred
+// strictly prior to submitting a local 1PC prewrite to Raft.
+func UnwrapLocalPreSubmitError(err error) (error, bool) {
+	var preErr *LocalPreSubmitError
+	if errors.As(err, &preErr) && preErr.Err != nil {
+		return preErr.Err, true
+	}
+	return nil, false
+}
+
 // LocalStore is a TiKV store running in the same process as the client.
 //
 // When the target of a request is a local store, RPCClient skips gRPC and the
@@ -352,7 +392,7 @@ func WithLocalStore(store LocalStore) Opt {
 // RPCClient, honoring WithLocalStore (including WithLocalStore(nil)) over the
 // process-wide default.
 func (c *RPCClient) DirectLocalStore() LocalStore {
-	if c == nil {
+	if c == nil || c.closed.Load() {
 		return nil
 	}
 	if c.option != nil && c.option.localStoreSet {
@@ -651,7 +691,6 @@ func (c *RPCClient) sendRequestLocalFast(
 			m.fallback.Inc()
 			return nil, localFastFallbackGRPC, nil
 		}
-		c.maybeLocalHealthFeedback(store, req.Type, nil)
 		m.err.Inc()
 		return nil, localFastHandled, err
 	}
