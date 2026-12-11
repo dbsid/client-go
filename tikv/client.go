@@ -126,6 +126,12 @@ func HasDefaultLocalStore() bool {
 	return client.HasDefaultLocalStore()
 }
 
+// ResolveDirectLocalStore returns the effective in-process LocalStore for c,
+// honoring WithLocalStore overrides and RPCClient.Close().
+func ResolveDirectLocalStore(c Client) LocalStore {
+	return client.ResolveDirectLocalStore(c)
+}
+
 // Timeout durations.
 const (
 	ReadTimeoutMedium     = client.ReadTimeoutMedium
