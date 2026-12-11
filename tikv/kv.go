@@ -575,6 +575,36 @@ func (s *KVStore) UUID() string {
 	return s.uuid
 }
 
+// HasDirectLocalPrewriteStore reports whether this store's TiKV client
+// resolves to an active LocalDirectPrewriteStore (honoring WithLocalStore
+// overrides and RPCClient.Close).
+func (s *KVStore) HasDirectLocalPrewriteStore() bool {
+	if s == nil {
+		return false
+	}
+	_, ok := client.ResolveDirectLocalStore(s.GetTiKVClient()).(client.LocalDirectPrewriteStore)
+	return ok
+}
+
+// IsKeyCachedLocalLeaderForWrite reports whether key currently maps to a valid
+// cached local leader region eligible for direct local 1PC prewrite.
+func (s *KVStore) IsKeyCachedLocalLeaderForWrite(key []byte) bool {
+	if s == nil {
+		return false
+	}
+	rawLocal := client.ResolveDirectLocalStore(s.GetTiKVClient())
+	directStore, ok := rawLocal.(client.LocalDirectPrewriteStore)
+	if !ok {
+		return false
+	}
+	rc := s.GetRegionCache()
+	if rc == nil || rc.GetAPIVersion() != kvrpcpb.APIVersion_V1 {
+		return false
+	}
+	_, _, _, _, _, _, _, _, _, _, _, ok = rc.TryGetCachedLocalLeaderForWrite(key, directStore.IsLocal)
+	return ok
+}
+
 // CurrentTimestamp returns current timestamp with the given txnScope (local or global).
 func (s *KVStore) CurrentTimestamp(txnScope string) (uint64, error) {
 	bo := retry.NewBackofferWithVars(context.Background(), transaction.TsoMaxBackoff, nil)
