@@ -192,3 +192,59 @@ func TestSkipOnceRequestWaitRCPreservesPenaltyAndPriority(t *testing.T) {
 	require.Equal(t, uint64(0), rec.lastRespInfo.ReadBytes())
 	require.Equal(t, time.Duration(0), rec.lastRespInfo.KVCPU())
 }
+
+func TestSkipOnceRequestWaitRCMultiKeySplit(t *testing.T) {
+	oldSwitch := ResourceControlSwitch.Load()
+	oldInterceptor := ResourceControlInterceptor.Load()
+	ResourceControlSwitch.Store(true)
+	rec := &penaltyRecordingInterceptor{
+		penalty:  &rmpb.Consumption{WriteBytes: 128},
+		priority: 11,
+	}
+	var rcIface resourceControlClient.ResourceGroupKVInterceptor = rec
+	ResourceControlInterceptor.Store(&rcIface)
+	t.Cleanup(func() {
+		ResourceControlSwitch.Store(oldSwitch)
+		ResourceControlInterceptor.Store(oldInterceptor)
+	})
+
+	ic := NewInterceptedClient(&captureReqClient{})
+	// Simulate a 3-key direct 1PC Prewrite fallback across a concurrent region split
+	// into a 1-key shard and a 2-key shard: neither shard should re-run OnRequestWait,
+	// while a subsequent retry must run OnRequestWait normally.
+	ctx := WithSkipOnceRequestWaitRC(context.Background(), LocalDirectFallbackRC{
+		Active:         true,
+		Penalty:        rec.penalty,
+		Priority:       uint64(rec.priority),
+		PreChargedKeys: 3,
+	})
+	mkPrewrite := func(n int) *tikvrpc.Request {
+		muts := make([]*kvrpcpb.Mutation, n)
+		for i := range muts {
+			muts[i] = &kvrpcpb.Mutation{Key: []byte{byte(i)}}
+		}
+		req := tikvrpc.NewRequest(tikvrpc.CmdPrewrite, &kvrpcpb.PrewriteRequest{Mutations: muts})
+		req.ResourceControlContext = &kvrpcpb.ResourceControlContext{ResourceGroupName: "default"}
+		return req
+	}
+
+	req1 := mkPrewrite(1)
+	_, err := ic.SendRequest(ctx, "127.0.0.1:20160", req1, time.Second)
+	require.NoError(t, err)
+	require.Equal(t, 0, rec.waitCalls)
+	require.EqualValues(t, 11, req1.GetResourceControlContext().OverridePriority)
+	require.Equal(t, rec.penalty, req1.GetResourceControlContext().Penalty)
+
+	req2 := mkPrewrite(2)
+	_, err = ic.SendRequest(ctx, "127.0.0.1:20160", req2, time.Second)
+	require.NoError(t, err)
+	require.Equal(t, 0, rec.waitCalls)
+	require.EqualValues(t, 11, req2.GetResourceControlContext().OverridePriority)
+	require.Nil(t, req2.GetResourceControlContext().Penalty)
+
+	// Budget exhausted (3 - 1 - 2 = 0): subsequent retry must call OnRequestWait.
+	reqRetry := mkPrewrite(1)
+	_, err = ic.SendRequest(ctx, "127.0.0.1:20160", reqRetry, time.Second)
+	require.NoError(t, err)
+	require.Equal(t, 1, rec.waitCalls)
+}

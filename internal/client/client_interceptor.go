@@ -58,7 +58,7 @@ func (r interceptedClient) SendRequest(ctx context.Context, addr string, req *ti
 
 	resourceGroupName, resourceControlInterceptor, reqInfo := getResourceControlInfo(ctx, req)
 	if resourceControlInterceptor != nil {
-		if skipPenalty, skipPriority, skipped := consumeSkipOnceRequestWaitRC(ctx); !skipped {
+		if skipPenalty, skipPriority, skipped := consumeSkipOnceRequestWaitRC(ctx, req); !skipped {
 			consumption, penalty, waitDuration, priority, err := resourceControlInterceptor.OnRequestWait(ctx, resourceGroupName, reqInfo)
 			if err != nil {
 				return nil, err
@@ -118,7 +118,7 @@ func (r interceptedClient) SendRequestAsync(ctx context.Context, addr string, re
 	resourceGroupName, resourceControlInterceptor, reqInfo := getResourceControlInfo(ctx, req)
 	if resourceControlInterceptor != nil {
 		var ruDetails *util.RUDetails
-		if skipPenalty, skipPriority, skipped := consumeSkipOnceRequestWaitRC(ctx); !skipped {
+		if skipPenalty, skipPriority, skipped := consumeSkipOnceRequestWaitRC(ctx, req); !skipped {
 			consumption, penalty, waitDuration, priority, err := resourceControlInterceptor.OnRequestWait(ctx, resourceGroupName, reqInfo)
 			if err != nil {
 				cb.Invoke(nil, err)
@@ -223,51 +223,80 @@ func GetResourceControlInfo(ctx context.Context, req *tikvrpc.Request) (
 type skipOnceRequestWaitRCKey struct{}
 
 type skipOnceRequestWaitRC struct {
-	pending  atomic.Bool
-	penalty  *rmpb.Consumption
-	priority uint64
+	remainingKeys atomic.Int64
+	penaltySent   atomic.Bool
+	penalty       *rmpb.Consumption
+	priority      uint64
 }
 
-// LocalDirectFallbackRC carries the pre-charged penalty and override priority
-// returned by BeginLocalDirect*RC so the immediate fallback RPC preserves them
-// when skipping its duplicate OnRequestWait call.
+// LocalDirectFallbackRC carries the pre-charged penalty, override priority, and
+// key budget returned by BeginLocalDirect*RC so immediate fallback RPC(s) skip
+// duplicate OnRequestWait calls (including when a multi-key 1PC batch splits
+// across regions on fallback).
 type LocalDirectFallbackRC struct {
-	Active   bool
-	Penalty  *rmpb.Consumption
-	Priority uint64
+	Active         bool
+	Penalty        *rmpb.Consumption
+	Priority       uint64
+	PreChargedKeys int64
 }
 
-// WithSkipOnceRequestWaitRC marks ctx so the immediate next fallback RPC skips
+// WithSkipOnceRequestWaitRC marks ctx so the immediate fallback RPC(s) skip
 // OnRequestWait (already accounted by BeginLocalDirect*RC) while applying the
 // pre-charged penalty/override priority and running OnResponseWait normally.
 func WithSkipOnceRequestWaitRC(ctx context.Context, fb LocalDirectFallbackRC) context.Context {
+	keys := fb.PreChargedKeys
+	if keys <= 0 {
+		keys = 1
+	}
 	s := &skipOnceRequestWaitRC{
 		penalty:  fb.Penalty,
 		priority: fb.Priority,
 	}
-	s.pending.Store(true)
+	s.remainingKeys.Store(keys)
 	return context.WithValue(ctx, skipOnceRequestWaitRCKey{}, s)
 }
 
-func consumeSkipOnceRequestWaitRC(ctx context.Context) (*rmpb.Consumption, uint64, bool) {
+func consumeSkipOnceRequestWaitRC(ctx context.Context, req *tikvrpc.Request) (*rmpb.Consumption, uint64, bool) {
 	s, ok := ctx.Value(skipOnceRequestWaitRCKey{}).(*skipOnceRequestWaitRC)
-	if ok && s != nil && s.pending.CompareAndSwap(true, false) {
-		return s.penalty, s.priority, true
+	if !ok || s == nil {
+		return nil, 0, false
 	}
-	return nil, 0, false
+	need := int64(1)
+	if req != nil && req.Type == tikvrpc.CmdPrewrite {
+		if pw := req.Prewrite(); pw != nil && len(pw.Mutations) > 0 {
+			need = int64(len(pw.Mutations))
+		}
+	}
+	for {
+		cur := s.remainingKeys.Load()
+		if cur < need {
+			if cur > 0 {
+				s.remainingKeys.CompareAndSwap(cur, 0)
+			}
+			return nil, 0, false
+		}
+		if s.remainingKeys.CompareAndSwap(cur, cur-need) {
+			var penalty *rmpb.Consumption
+			if s.penalty != nil && s.penaltySent.CompareAndSwap(false, true) {
+				penalty = s.penalty
+			}
+			return penalty, s.priority, true
+		}
+	}
 }
 
 // LocalDirectGetRCState holds resource-control state across a direct local
 // point Get or 1PC Prewrite call without allocating protobuf wrappers.
 type LocalDirectGetRCState struct {
-	groupName    string
-	interceptor  resourceControlClient.ResourceGroupKVInterceptor
-	reqInfo      resourcecontrol.RequestInfo
-	respInfo     resourcecontrol.ResponseInfo
-	ruDetails    *util.RUDetails
-	penalty      *rmpb.Consumption
-	priority     uint64
-	hasRUDetails bool
+	groupName      string
+	interceptor    resourceControlClient.ResourceGroupKVInterceptor
+	reqInfo        resourcecontrol.RequestInfo
+	respInfo       resourcecontrol.ResponseInfo
+	ruDetails      *util.RUDetails
+	penalty        *rmpb.Consumption
+	priority       uint64
+	preChargedKeys int64
+	hasRUDetails   bool
 }
 
 // FallbackRC returns the pre-charged fallback metadata if BeginLocalDirect*RC
@@ -276,10 +305,15 @@ func (s *LocalDirectGetRCState) FallbackRC() LocalDirectFallbackRC {
 	if s.interceptor == nil {
 		return LocalDirectFallbackRC{}
 	}
+	keys := s.preChargedKeys
+	if keys <= 0 {
+		keys = 1
+	}
 	return LocalDirectFallbackRC{
-		Active:   true,
-		Penalty:  s.penalty,
-		Priority: s.priority,
+		Active:         true,
+		Penalty:        s.penalty,
+		Priority:       s.priority,
+		PreChargedKeys: keys,
 	}
 }
 
@@ -332,6 +366,7 @@ func BeginLocalDirectGetRC(ctx context.Context, req *LocalDirectGetReq, accessLo
 	state.penalty = penalty
 	state.priority = uint64(priority)
 	state.hasRUDetails = true
+	state.preChargedKeys = 1
 	if val := ctx.Value(util.RUDetailsCtxKey); val != nil {
 		state.ruDetails = val.(*util.RUDetails)
 		state.ruDetails.Update(consumption, waitDuration)
@@ -408,6 +443,7 @@ func BeginLocalDirectPrewriteRC(
 	state.penalty = penalty
 	state.priority = uint64(priority)
 	state.hasRUDetails = true
+	state.preChargedKeys = int64(max(req.MutationsLen, 1))
 	if val := ctx.Value(util.RUDetailsCtxKey); val != nil {
 		state.ruDetails = val.(*util.RUDetails)
 		state.ruDetails.Update(consumption, waitDuration)
