@@ -109,11 +109,21 @@ type LocalHealthReporter interface {
 	HealthFeedback() (feedback *kvrpcpb.HealthFeedback, interval time.Duration, err error)
 }
 
-// LocalCmdCaller is an optional interface implemented by a LocalStore that
-// dispatches fast point/in-memory commands synchronously on the caller thread
-// while submitting slower commands asynchronously.
-type LocalCmdCaller interface {
-	CallWithCmd(ctx context.Context, req []byte, cmdType tikvrpc.CmdType, resp *tikvpb.BatchCommandsResponse_Response, timeout time.Duration) error
+type skipOnceLocalFastGetKey struct{}
+
+// WithSkipOnceLocalFastGet marks ctx so the very next eligible local CmdGet
+// skips LocalFastSyncStore.CallGetSync once and goes straight to
+// LocalStore.Call. KVSnapshot.Get sets this when LocalDirectGetStore already
+// attempted the synchronous C ABI and received WOULD_BLOCK, avoiding a second
+// doomed synchronous FFI call before reading the structured KeyError/RegionError
+// on Attempt 1 while keeping CallGetSync active for subsequent retries.
+func WithSkipOnceLocalFastGet(ctx context.Context) context.Context {
+	return context.WithValue(ctx, skipOnceLocalFastGetKey{}, &atomic.Bool{})
+}
+
+func consumeSkipOnceLocalFastGet(ctx context.Context) bool {
+	flag, ok := ctx.Value(skipOnceLocalFastGetKey{}).(*atomic.Bool)
+	return ok && flag != nil && flag.CompareAndSwap(false, true)
 }
 
 // LocalFastSyncStore is an optional interface implemented by a LocalStore that
@@ -510,11 +520,7 @@ func callLocal(
 	}
 	start := time.Now()
 	resp = &tikvpb.BatchCommandsResponse_Response{}
-	if cc, ok := store.(LocalCmdCaller); ok {
-		err = cc.CallWithCmd(ctx, payload, cmdType, resp, timeout)
-	} else {
-		err = store.Call(ctx, payload, resp, timeout)
-	}
+	err = store.Call(ctx, payload, resp, timeout)
 	m := getLocalCmdMetric(cmdType)
 	if errors.Is(err, ErrLocalStoreUnavailable) {
 		m.fallback.Inc()
@@ -618,6 +624,9 @@ func (c *RPCClient) sendRequestLocalFast(
 			effectiveTimeout = rem
 			hasTimeout = true
 		}
+	}
+	if req.Type == tikvrpc.CmdGet && consumeSkipOnceLocalFastGet(ctx) {
+		return nil, localFastMiss, nil
 	}
 	if req.Context.RequestOrigin == kvrpcpb.RequestOrigin_RequestOriginUnknown {
 		req.Context.RequestOrigin = tikvrpc.GetDefaultRequestOrigin()

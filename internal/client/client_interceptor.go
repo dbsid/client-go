@@ -234,10 +234,11 @@ type skipOnceRequestWaitRC struct {
 // duplicate OnRequestWait calls (including when a multi-key 1PC batch splits
 // across regions on fallback).
 type LocalDirectFallbackRC struct {
-	Active         bool
-	Penalty        *rmpb.Consumption
-	Priority       uint64
-	PreChargedKeys int64
+	Active          bool
+	SkipOnceFastGet bool
+	Penalty         *rmpb.Consumption
+	Priority        uint64
+	PreChargedKeys  int64
 }
 
 // WithSkipOnceRequestWaitRC marks ctx so the immediate fallback RPC(s) skip
