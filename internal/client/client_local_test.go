@@ -23,11 +23,13 @@ import (
 	"time"
 
 	"github.com/pingcap/kvproto/pkg/coprocessor"
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/tikvpb"
 	"github.com/stretchr/testify/require"
 	tikverr "github.com/tikv/client-go/v2/error"
+	"github.com/tikv/client-go/v2/internal/apicodec"
 	"github.com/tikv/client-go/v2/metrics"
 	"github.com/tikv/client-go/v2/tikvrpc"
 	"github.com/tikv/client-go/v2/util/async"
@@ -414,28 +416,45 @@ type fastAsyncLocalStore struct {
 	fastBatchGetCalls  atomic.Int32
 	fastPessLockCalls  atomic.Int32
 	fastCopCalls       atomic.Int32
-	cmdCalls           atomic.Int32
 	lastMaxExecMs      atomic.Uint64
+	lastAPIVersion     atomic.Int32
+	lastKeyspaceID     atomic.Uint32
+	lastHasKeyspaceID  atomic.Bool
+	lastKeyspaceName   atomic.Value
 	fallbackFast       atomic.Bool
 	unavailableFast    atomic.Bool
 	returnNilTypedResp atomic.Bool
 	unhandledErr       atomic.Pointer[error]
-	cmdErr             atomic.Pointer[error]
+	callErr            atomic.Pointer[error]
+	copRespOverride    atomic.Pointer[coprocessor.Response]
 }
 
-func (s *fastAsyncLocalStore) CallWithCmd(ctx context.Context, req []byte, _ tikvrpc.CmdType, resp *tikvpb.BatchCommandsResponse_Response, timeout time.Duration) error {
-	s.cmdCalls.Add(1)
-	if ep := s.cmdErr.Load(); ep != nil {
+func (s *fastAsyncLocalStore) Call(ctx context.Context, req []byte, resp *tikvpb.BatchCommandsResponse_Response, timeout time.Duration) error {
+	if ep := s.callErr.Load(); ep != nil {
 		return *ep
 	}
 	return s.fakeLocalStore.Call(ctx, req, resp, timeout)
 }
 
+func (s *fastAsyncLocalStore) recordFastCtx(reqCtx *kvrpcpb.Context) {
+	if reqCtx == nil {
+		return
+	}
+	s.lastMaxExecMs.Store(reqCtx.MaxExecutionDurationMs)
+	s.lastAPIVersion.Store(int32(reqCtx.ApiVersion))
+	if ks, ok := reqCtx.Keyspace.(*kvrpcpb.Context_KeyspaceId); ok && ks != nil {
+		s.lastHasKeyspaceID.Store(true)
+		s.lastKeyspaceID.Store(ks.KeyspaceId)
+	} else {
+		s.lastHasKeyspaceID.Store(false)
+		s.lastKeyspaceID.Store(0)
+	}
+	s.lastKeyspaceName.Store(reqCtx.KeyspaceName)
+}
+
 func (s *fastAsyncLocalStore) CallGetSync(_ context.Context, reqCtx *kvrpcpb.Context, req *kvrpcpb.GetRequest) (*kvrpcpb.GetResponse, bool, error) {
 	s.fastGetCalls.Add(1)
-	if reqCtx != nil {
-		s.lastMaxExecMs.Store(reqCtx.MaxExecutionDurationMs)
-	}
+	s.recordFastCtx(reqCtx)
 	if ep := s.unhandledErr.Load(); ep != nil {
 		return nil, false, *ep
 	}
@@ -483,8 +502,9 @@ func (s *fastAsyncLocalStore) CallPessimisticLockSync(_ context.Context, _ *kvrp
 	return &kvrpcpb.PessimisticLockResponse{Values: [][]byte{[]byte("locked")}}, true, nil
 }
 
-func (s *fastAsyncLocalStore) CallCopSync(_ context.Context, _ *kvrpcpb.Context, _ *coprocessor.Request) (*coprocessor.Response, bool, error) {
+func (s *fastAsyncLocalStore) CallCopSync(_ context.Context, reqCtx *kvrpcpb.Context, _ *coprocessor.Request) (*coprocessor.Response, bool, error) {
 	s.fastCopCalls.Add(1)
+	s.recordFastCtx(reqCtx)
 	if s.unavailableFast.Load() {
 		return nil, true, ErrLocalStoreUnavailable
 	}
@@ -493,6 +513,14 @@ func (s *fastAsyncLocalStore) CallCopSync(_ context.Context, _ *kvrpcpb.Context,
 	}
 	if s.returnNilTypedResp.Load() {
 		return nil, true, nil
+	}
+	if override := s.copRespOverride.Load(); override != nil {
+		cp := *override
+		if override.Range != nil {
+			r := *override.Range
+			cp.Range = &r
+		}
+		return &cp, true, nil
 	}
 	return &coprocessor.Response{Data: []byte("cop-data")}, true, nil
 }
@@ -590,13 +618,11 @@ func TestSendRequestLocalFastAllCmdsAndEdgeCases(t *testing.T) {
 	// and fall straight through to gRPC (which fails on closed port 127.0.0.1:1).
 	store.unavailableFast.Store(true)
 	prevCalls := store.calls.Load()
-	prevCmdCalls := store.cmdCalls.Load()
 	shortCtx, shortCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer shortCancel()
 	_, err = cli.SendRequest(shortCtx, "127.0.0.1:1", getReq, 50*time.Millisecond)
 	require.Error(t, err)
 	require.Equal(t, prevCalls, store.calls.Load())
-	require.Equal(t, prevCmdCalls, store.cmdCalls.Load())
 	store.unavailableFast.Store(false)
 }
 
@@ -606,7 +632,6 @@ func TestSendRequestLocalFastTimeoutUnhandledErrAndAsyncEdges(t *testing.T) {
 	defer cli.Close()
 
 	// Compile-time check that exported interfaces are satisfied.
-	var _ LocalCmdCaller = store
 	var _ LocalFastSyncStore = store
 	var _ LocalFastCopSyncStore = store
 
@@ -618,7 +643,7 @@ func TestSendRequestLocalFastTimeoutUnhandledErrAndAsyncEdges(t *testing.T) {
 	_, err = cli.SendRequest(context.Background(), "127.0.0.1:1", getReq, -5*time.Millisecond)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.EqualValues(t, 0, store.fastGetCalls.Load())
-	require.EqualValues(t, 0, store.cmdCalls.Load())
+	require.EqualValues(t, 0, store.calls.Load())
 
 	// 2. Positive timeout clamps reqCtx.MaxExecutionDurationMs without mutating req.Context.
 	getReq.Context.MaxExecutionDurationMs = 60000
@@ -628,23 +653,22 @@ func TestSendRequestLocalFastTimeoutUnhandledErrAndAsyncEdges(t *testing.T) {
 	require.EqualValues(t, 25, store.lastMaxExecMs.Load())
 	require.EqualValues(t, 60000, getReq.Context.MaxExecutionDurationMs)
 
-	// 3. (!handled, err != nil) must propagate err directly without falling back to CallWithCmd.
+	// 3. (!handled, err != nil) must propagate err directly without falling back to LocalStore.Call.
 	boom := errors.New("partial failure")
 	store.unhandledErr.Store(&boom)
-	prevCmd := store.cmdCalls.Load()
+	prevCalls := store.calls.Load()
 	_, err = cli.SendRequest(context.Background(), "127.0.0.1:1", getReq, time.Second)
 	require.ErrorIs(t, err, boom)
-	require.Equal(t, prevCmd, store.cmdCalls.Load())
+	require.Equal(t, prevCalls, store.calls.Load())
 	store.unhandledErr.Store(nil)
 
-	// 4. LocalCmdCaller error propagation when fast path misses.
+	// 4. LocalStore.Call error propagation when fast path misses.
 	store.fallbackFast.Store(true)
-	cmdBoom := errors.New("cmd boom")
-	store.cmdErr.Store(&cmdBoom)
+	callBoom := errors.New("call boom")
+	store.callErr.Store(&callBoom)
 	_, err = cli.SendRequest(context.Background(), "127.0.0.1:1", getReq, time.Second)
-	require.ErrorIs(t, err, cmdBoom)
-	require.EqualValues(t, 1, store.cmdCalls.Load())
-	store.cmdErr.Store(nil)
+	require.ErrorIs(t, err, callBoom)
+	store.callErr.Store(nil)
 	store.fallbackFast.Store(false)
 
 	// 5. SendRequestAsync with nil executor invokes callback directly on fast path.
@@ -698,4 +722,92 @@ func TestSendRequestLocalFastTimeoutUnhandledErrAndAsyncEdges(t *testing.T) {
 	metrics.TiKVLocalRequestDuration = oldDur
 	require.Same(t, oldCounter, getLocalCmdMetric(tikvrpc.CmdGet).counterVec)
 	require.Same(t, oldCounter, getLocalCmdMetric(tikvrpc.CmdCop).counterVec)
+}
+
+func TestWithSkipOnceLocalFastGet(t *testing.T) {
+	store := &fastAsyncLocalStore{fakeLocalStore: fakeLocalStore{addr: "127.0.0.1:1", storeID: 9}}
+	cli := NewRPCClient(WithLocalStore(store))
+	defer cli.Close()
+
+	ctx := WithSkipOnceLocalFastGet(context.Background())
+
+	// Non-Get commands must NOT consume the one-shot CmdGet skip token.
+	bgReq := tikvrpc.NewRequest(tikvrpc.CmdBatchGet, &kvrpcpb.BatchGetRequest{Keys: [][]byte{[]byte("k1")}})
+	bgReq.Context.Peer = &metapb.Peer{StoreId: 9}
+	_, err := cli.SendRequest(ctx, "127.0.0.1:1", bgReq, time.Second)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, store.fastBatchGetCalls.Load())
+
+	// First CmdGet skips CallGetSync and goes directly to LocalStore.Call.
+	getReq := tikvrpc.NewRequest(tikvrpc.CmdGet, &kvrpcpb.GetRequest{Key: []byte("a")})
+	getReq.Context.Peer = &metapb.Peer{StoreId: 9}
+	resp, err := cli.SendRequest(ctx, "127.0.0.1:1", getReq, time.Second)
+	require.NoError(t, err)
+	require.Equal(t, []byte("v-a"), resp.Resp.(*kvrpcpb.GetResponse).Value)
+	require.EqualValues(t, 0, store.fastGetCalls.Load())
+	require.EqualValues(t, 1, store.calls.Load())
+
+	// Second CmdGet on the same ctx (e.g., retry after lock resolution) uses CallGetSync.
+	resp, err = cli.SendRequest(ctx, "127.0.0.1:1", getReq, time.Second)
+	require.NoError(t, err)
+	require.Equal(t, []byte("get:a"), resp.Resp.(*kvrpcpb.GetResponse).Value)
+	require.EqualValues(t, 1, store.fastGetCalls.Load())
+	require.EqualValues(t, 1, store.calls.Load())
+}
+
+func TestSendRequestLocalFastAPIV2KeyspaceAndPagedCop(t *testing.T) {
+	codec, err := apicodec.NewCodecV2(apicodec.ModeTxn, &keyspacepb.KeyspaceMeta{
+		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 42},
+		Name:     "ks42",
+	})
+	require.NoError(t, err)
+
+	store := &fastAsyncLocalStore{fakeLocalStore: fakeLocalStore{addr: "127.0.0.1:1", storeID: 9}}
+	cli := NewRPCClient(WithLocalStore(store), WithCodec(codec))
+	defer cli.Close()
+
+	// 1. API V2 Get: codec prefixes key + populates APIVersion_V2, KeyspaceId=42, KeyspaceName="ks42".
+	getReq := tikvrpc.NewRequest(tikvrpc.CmdGet, &kvrpcpb.GetRequest{Key: []byte("user-k")})
+	getReq.Context.Peer = &metapb.Peer{StoreId: 9}
+	encodedUserK := codec.EncodeKey([]byte("user-k"))
+	resp, err := cli.SendRequest(context.Background(), "127.0.0.1:1", getReq, time.Second)
+	require.NoError(t, err)
+	require.Equal(t, append([]byte("get:"), encodedUserK...), resp.Resp.(*kvrpcpb.GetResponse).Value)
+	require.Equal(t, int32(kvrpcpb.APIVersion_V2), store.lastAPIVersion.Load())
+	require.True(t, store.lastHasKeyspaceID.Load())
+	require.EqualValues(t, 42, store.lastKeyspaceID.Load())
+	require.Equal(t, "ks42", store.lastKeyspaceName.Load())
+
+	// 2. API V2 BatchGet: codec strips keyspace prefix from returned KvPair.Key.
+	bgReq := tikvrpc.NewRequest(tikvrpc.CmdBatchGet, &kvrpcpb.BatchGetRequest{
+		Keys: [][]byte{[]byte("k1"), []byte("k2")},
+	})
+	bgReq.Context.Peer = &metapb.Peer{StoreId: 9}
+	resp, err = cli.SendRequest(context.Background(), "127.0.0.1:1", bgReq, time.Second)
+	require.NoError(t, err)
+	pairs := resp.Resp.(*kvrpcpb.BatchGetResponse).Pairs
+	require.Len(t, pairs, 2)
+	require.Equal(t, []byte("k1"), pairs[0].Key)
+	require.Equal(t, []byte("k2"), pairs[1].Key)
+
+	// 3. API V2 Paged Coprocessor: codec strips keyspace prefix from returned Response.Range.
+	encStart, encEnd := codec.EncodeRange([]byte("a"), []byte("m"))
+	store.copRespOverride.Store(&coprocessor.Response{
+		Data:  []byte("page-1"),
+		Range: &coprocessor.KeyRange{Start: encStart, End: encEnd},
+	})
+	copReq := tikvrpc.NewRequest(tikvrpc.CmdCop, &coprocessor.Request{
+		Tp:         103,
+		PagingSize: 128,
+		Ranges:     []*coprocessor.KeyRange{{Start: []byte("a"), End: []byte("z")}},
+	})
+	copReq.Context.Peer = &metapb.Peer{StoreId: 9}
+	resp, err = cli.SendRequest(context.Background(), "127.0.0.1:1", copReq, time.Second)
+	require.NoError(t, err)
+	copResp := resp.Resp.(*coprocessor.Response)
+	require.Equal(t, []byte("page-1"), []byte(copResp.Data))
+	require.NotNil(t, copResp.Range)
+	require.Equal(t, []byte("a"), copResp.Range.Start)
+	require.Equal(t, []byte("m"), copResp.Range.End)
+	require.EqualValues(t, 1, store.fastCopCalls.Load())
 }

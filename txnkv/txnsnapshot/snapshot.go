@@ -852,6 +852,9 @@ func (s *KVSnapshot) getWithBuf(ctx context.Context, k []byte, dst []byte, optio
 	if fallbackRC.Active {
 		ctx = client.WithSkipOnceRequestWaitRC(ctx, fallbackRC)
 	}
+	if fallbackRC.SkipOnceFastGet {
+		ctx = client.WithSkipOnceLocalFastGet(ctx)
+	}
 	ctx = context.WithValue(ctx, retry.TxnStartKey, s.version)
 	if ctx.Value(util.RequestSourceKey) == nil {
 		ctx = context.WithValue(ctx, util.RequestSourceKey, *s.RequestSource)
@@ -1034,7 +1037,9 @@ func (s *KVSnapshot) tryLocalGetDirectLocked(ctx context.Context, k []byte, opt 
 	if !handled {
 		s.mu.RLock()
 		unlocked = false
-		return kv.ValueEntry{}, false, rcState.FallbackRC(), nil
+		fb := rcState.FallbackRC()
+		fb.SkipOnceFastGet = true
+		return kv.ValueEntry{}, false, fb, nil
 	}
 	elapsed := time.Since(start)
 	client.RecordLocalDirectCmdOK(tikvrpc.CmdGet, elapsed)
