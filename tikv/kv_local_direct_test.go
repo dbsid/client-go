@@ -16,9 +16,12 @@ package tikv
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/pingcap/kvproto/pkg/errorpb"
+	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/kvproto/pkg/tikvpb"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/config/retry"
@@ -112,4 +115,102 @@ func TestKVStoreDirectLocalPrewriteHelpers(t *testing.T) {
 	require.NoError(t, rpcCli.Close())
 	require.False(t, store.HasDirectLocalPrewriteStore())
 	require.False(t, store.IsKeyCachedLocalLeaderForWrite([]byte("a")))
+}
+
+type stubDirectAndFastGetLocalStore struct {
+	localAddr      string
+	directGetCalls atomic.Int32
+	fastGetCalls   atomic.Int32
+	pbCalls        atomic.Int32
+	directBlock    atomic.Bool
+}
+
+func (s *stubDirectAndFastGetLocalStore) IsLocal(addr string, _ uint64) bool {
+	return addr == s.localAddr
+}
+
+func (s *stubDirectAndFastGetLocalStore) CallGetDirectSync(_ context.Context, req *client.LocalDirectGetReq, resp *client.LocalDirectGetResp) (bool, error) {
+	s.directGetCalls.Add(1)
+	if s.directBlock.Load() {
+		return false, nil
+	}
+	resp.Value = append([]byte("direct:"), req.Key...)
+	return true, nil
+}
+
+func (s *stubDirectAndFastGetLocalStore) CallGetSync(_ context.Context, _ *kvrpcpb.Context, req *kvrpcpb.GetRequest) (*kvrpcpb.GetResponse, bool, error) {
+	s.fastGetCalls.Add(1)
+	return &kvrpcpb.GetResponse{Value: append([]byte("fast:"), req.Key...)}, true, nil
+}
+
+func (s *stubDirectAndFastGetLocalStore) CallBatchGetSync(context.Context, *kvrpcpb.Context, *kvrpcpb.BatchGetRequest) (*kvrpcpb.BatchGetResponse, bool, error) {
+	return nil, false, nil
+}
+
+func (s *stubDirectAndFastGetLocalStore) CallPessimisticLockSync(context.Context, *kvrpcpb.Context, *kvrpcpb.PessimisticLockRequest) (*kvrpcpb.PessimisticLockResponse, bool, error) {
+	return nil, false, nil
+}
+
+func (s *stubDirectAndFastGetLocalStore) Call(_ context.Context, req []byte, resp *tikvpb.BatchCommandsResponse_Response, _ time.Duration) error {
+	s.pbCalls.Add(1)
+	decoded := &tikvpb.BatchCommandsRequest_Request{}
+	if err := decoded.Unmarshal(req); err != nil {
+		return err
+	}
+	if decoded.GetGet() != nil {
+		resp.Cmd = &tikvpb.BatchCommandsResponse_Response_Get{
+			Get: &kvrpcpb.GetResponse{
+				RegionError: &errorpb.Error{
+					ServerIsBusy: &errorpb.ServerIsBusy{BackoffMs: 1},
+				},
+			},
+		}
+	}
+	return nil
+}
+
+func TestKVSnapshotDirectLocalGetSkipOnceFastFallback(t *testing.T) {
+	mockCli, cluster, pdClient, err := testutils.NewMockTiKV("", nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = mockCli.Close() })
+
+	localAddr := "store1"
+	storeID1 := cluster.AllocID()
+	p1 := cluster.AllocID()
+	cluster.AddStore(storeID1, localAddr)
+	cluster.Bootstrap(cluster.AllocID(), []uint64{storeID1}, []uint64{p1}, p1)
+
+	ls := &stubDirectAndFastGetLocalStore{localAddr: localAddr}
+	rpcCli := client.NewRPCClient(client.WithLocalStore(ls))
+	t.Cleanup(func() { _ = rpcCli.Close() })
+
+	store, err := NewTestTiKVStore(rpcCli, pdClient, nil, nil, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	store.SetTiKVClient(client.NewReqCollapse(client.NewInterceptedClient(rpcCli)))
+
+	// 1. Cold region cache: tryLocalGetDirectLocked misses pre-FFI (!cachedOK),
+	// so Attempt 1 inside s.get MUST still take CallGetSync (zero pbCalls).
+	snapCold := store.GetSnapshot(10)
+	entry, err := snapCold.Get(context.Background(), []byte("k1"))
+	require.NoError(t, err)
+	require.Equal(t, []byte("fast:k1"), entry.Value)
+	require.EqualValues(t, 0, ls.directGetCalls.Load())
+	require.EqualValues(t, 1, ls.fastGetCalls.Load())
+	require.EqualValues(t, 0, ls.pbCalls.Load())
+
+	// 2. Warm region cache + direct FFI WOULD_BLOCK (!handled):
+	// Attempt 1 inside s.get MUST skip CallGetSync once and call LocalStore.Call
+	// directly to fetch RegionError(ServerIsBusy), back off synchronously, and
+	// Attempt 2 MUST re-enable and hit CallGetSync!
+	ls.directBlock.Store(true)
+	snapBusy := store.GetSnapshot(20)
+	entry, err = snapBusy.Get(context.Background(), []byte("k2"))
+	require.NoError(t, err)
+	require.Equal(t, []byte("fast:k2"), entry.Value)
+	require.EqualValues(t, 1, ls.directGetCalls.Load())
+	// fastGetCalls increased by ONLY 1 (Attempt 2 after backoff), NOT 2!
+	require.EqualValues(t, 2, ls.fastGetCalls.Load())
+	// pbCalls == 1: Attempt 1 CmdGet (returns ServerIsBusy).
+	require.EqualValues(t, 1, ls.pbCalls.Load())
 }
