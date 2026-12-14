@@ -203,7 +203,8 @@ func (b *batchCommandsEntry) async() bool {
 
 func (b *batchCommandsEntry) response(resp *tikvpb.BatchCommandsResponse_Response) {
 	if b.async() {
-		b.cb.Schedule(tikvrpc.FromBatchCommandsResponse(resp))
+		rpcResp, err := tikvrpc.FromBatchCommandsResponse(resp)
+		invokeOrScheduleCallback(b.cb, rpcResp, err)
 	} else {
 		b.res <- resp
 	}
@@ -211,7 +212,7 @@ func (b *batchCommandsEntry) response(resp *tikvpb.BatchCommandsResponse_Respons
 
 func (b *batchCommandsEntry) error(err error) {
 	if b.async() {
-		b.cb.Schedule(nil, err)
+		invokeOrScheduleCallback(b.cb, nil, err)
 		return
 	}
 	b.err = err

@@ -811,3 +811,92 @@ func TestSendRequestLocalFastAPIV2KeyspaceAndPagedCop(t *testing.T) {
 	require.Equal(t, []byte("m"), copResp.Range.End)
 	require.EqualValues(t, 1, store.fastCopCalls.Load())
 }
+
+type blockingAsyncLocalStore struct {
+	fakeLocalStore
+	started chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingAsyncLocalStore) Call(ctx context.Context, req []byte, resp *tikvpb.BatchCommandsResponse_Response, timeout time.Duration) error {
+	select {
+	case s.started <- struct{}{}:
+	default:
+	}
+	<-s.release
+	return s.fakeLocalStore.Call(ctx, req, resp, timeout)
+}
+
+// Regression test for F1: mutating or reusing *req after a cancellation
+// callback fires must not race with the background sendRequestAsyncLocal
+// goroutine reading req.Type or req.Context.
+func TestSendRequestAsyncLocalCancelNoDataRace(t *testing.T) {
+	for _, mode := range []string{"immediate", "after-start", "concurrent-return"} {
+		store := &blockingAsyncLocalStore{
+			fakeLocalStore: fakeLocalStore{addr: "127.0.0.1:1", storeID: 9},
+			started:        make(chan struct{}, 1),
+			release:        make(chan struct{}),
+		}
+		cli := NewRPCClient(WithLocalStore(store))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		req := tikvrpc.NewRequest(tikvrpc.CmdPrewrite, &kvrpcpb.PrewriteRequest{})
+		req.Context.Peer = &metapb.Peer{StoreId: 9}
+
+		done := make(chan error, 1)
+		cli.SendRequestAsync(ctx, "127.0.0.1:1", req, async.NewCallback(nil, func(_ *tikvrpc.Response, err error) {
+			*req = tikvrpc.Request{}
+			done <- err
+		}))
+
+		switch mode {
+		case "immediate":
+			cancel()
+			require.ErrorIs(t, <-done, context.Canceled)
+			close(store.release)
+		case "after-start":
+			<-store.started
+			cancel()
+			require.ErrorIs(t, <-done, context.Canceled)
+			close(store.release)
+		case "concurrent-return":
+			<-store.started
+			go cancel()
+			close(store.release)
+			<-done
+		}
+		time.Sleep(time.Millisecond)
+		_ = cli.Close()
+	}
+}
+
+// Regression test for nil executor: SendRequestAsync with async.NewCallback(nil, ...)
+// must invoke the callback directly without panicking on cb.Schedule.
+func TestSendRequestAsyncLocalNilExecutor(t *testing.T) {
+	store := &fakeLocalStore{addr: "127.0.0.1:1", storeID: 9}
+	cli := NewRPCClient(WithLocalStore(store))
+	defer cli.Close()
+
+	req := tikvrpc.NewRequest(tikvrpc.CmdGet, &kvrpcpb.GetRequest{Key: []byte("a")})
+	req.Context.Peer = &metapb.Peer{StoreId: 9}
+
+	got := make(chan struct {
+		resp *tikvrpc.Response
+		err  error
+	}, 1)
+	cli.SendRequestAsync(context.Background(), "127.0.0.1:1", req, async.NewCallback(nil, func(resp *tikvrpc.Response, err error) {
+		got <- struct {
+			resp *tikvrpc.Response
+			err  error
+		}{resp: resp, err: err}
+	}))
+
+	select {
+	case res := <-got:
+		require.NoError(t, res.err)
+		require.Equal(t, []byte("v-a"), res.resp.Resp.(*kvrpcpb.GetResponse).Value)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for nil-executor callback")
+	}
+}

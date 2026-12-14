@@ -865,6 +865,8 @@ func (c *RPCClient) sendRequestAsyncLocal(
 		}
 		return resp, err
 	})
+	reqType := req.Type
+	storeID := req.Context.GetPeer().GetStoreId()
 	stop := context.AfterFunc(ctx, func() {
 		atomic.StoreInt32(&entry.canceled, 1)
 		entry.error(ctx.Err())
@@ -874,13 +876,13 @@ func (c *RPCClient) sendRequestAsyncLocal(
 		stop()
 	}
 	go func() {
-		resp, fallback, err := callLocal(entry.ctx, store, entry.req, req.Type, 0)
+		resp, fallback, err := callLocal(entry.ctx, store, entry.req, reqType, 0)
 		if fallback {
 			if entry.isCanceled() {
 				releaseEncodedBatchCmd(entry.req)
 				return
 			}
-			c.queueBatchEntry(addr, req.Context.GetPeer().GetStoreId(), entry, &fallbackPool, &fallbackMetrics)
+			c.queueBatchEntry(addr, storeID, entry, &fallbackPool, &fallbackMetrics)
 			return
 		}
 		if entry.isCanceled() {
@@ -895,10 +897,18 @@ func (c *RPCClient) sendRequestAsyncLocal(
 			entry.error(decodeErr)
 			return
 		}
-		c.maybeLocalHealthFeedback(store, req.Type, rpcResp)
-		entry.cb.Schedule(rpcResp, nil)
+		c.maybeLocalHealthFeedback(store, reqType, rpcResp)
+		invokeOrScheduleCallback(entry.cb, rpcResp, nil)
 	}()
 	return true
+}
+
+func invokeOrScheduleCallback(cb async.Callback[*tikvrpc.Response], resp *tikvrpc.Response, err error) {
+	if cb.Executor() != nil {
+		cb.Schedule(resp, err)
+	} else {
+		cb.Invoke(resp, err)
+	}
 }
 
 // queueBatchEntry sends an encoded entry through the gRPC batch connection
