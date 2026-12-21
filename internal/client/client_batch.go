@@ -1452,9 +1452,47 @@ func sendBatchRequest(
 	req *tikvpb.BatchCommandsRequest_Request,
 	timeout time.Duration,
 	priority uint64,
+) (*tikvrpc.Response, error) {
+	return sendBatchRequestWithDeadline(
+		ctx,
+		addr,
+		forwardedHost,
+		batchConn,
+		batchRequestMetrics,
+		req,
+		timeout,
+		priority,
+		time.Time{},
+		false,
+	)
+}
+
+func sendBatchRequestWithDeadline(
+	ctx context.Context,
+	addr string,
+	forwardedHost string,
+	batchConn *batchConn,
+	batchRequestMetrics *batchRequestStageMetrics,
+	req *tikvpb.BatchCommandsRequest_Request,
+	timeout time.Duration,
+	priority uint64,
+	attemptDeadline time.Time,
+	hasDeadline bool,
 ) (_ *tikvrpc.Response, err error) {
 	if err := encodeRequestCmd(req); err != nil {
 		return nil, err
+	}
+	waitTimeout := timeout
+	if hasDeadline {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			releaseEncodedBatchCmd(req)
+			return nil, errors.WithStack(ctxErr)
+		}
+		waitTimeout = time.Until(attemptDeadline)
+		if waitTimeout <= 0 {
+			releaseEncodedBatchCmd(req)
+			return nil, errors.WithMessage(context.DeadlineExceeded, "wait sendLoop")
+		}
 	}
 	entry := &batchCommandsEntry{
 		ctx:                 ctx,
@@ -1467,7 +1505,7 @@ func sendBatchRequest(
 		pri:                 priority,
 		reqArriveAt:         time.Now(),
 	}
-	timer := time.NewTimer(timeout)
+	timer := time.NewTimer(waitTimeout)
 	defer func() {
 		timer.Stop()
 		observeBatchRequestCompletion(entry, err)
@@ -1476,13 +1514,16 @@ func sendBatchRequest(
 	select {
 	case batchConn.batchCommandsCh <- entry:
 	case <-ctx.Done():
+		releaseEncodedBatchCmd(req)
 		logutil.Logger(ctx).Debug("send request is cancelled",
 			zap.String("to", addr), zap.String("cause", ctx.Err().Error()))
 		return nil, errors.WithStack(ctx.Err())
 	case <-batchConn.closed:
+		releaseEncodedBatchCmd(req)
 		logutil.Logger(ctx).Debug("send request is cancelled (batchConn closed)", zap.String("to", addr))
 		return nil, errors.New("batchConn closed")
 	case <-timer.C:
+		releaseEncodedBatchCmd(req)
 		return nil, errors.WithMessage(context.DeadlineExceeded, "wait sendLoop")
 	}
 

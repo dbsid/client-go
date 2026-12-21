@@ -88,8 +88,11 @@ func (c *RPCClient) SendRequestAsync(ctx context.Context, addr string, req *tikv
 	// cancellable worker pool when an Executor (e.g. multi-region BatchGet
 	// RunLoop) is provided so submission never blocks subsequent batches,
 	// while preserving the inline zero-overhead fast path for nil-executor callers.
+	attemptDeadline, hasDeadline := computeAttemptDeadline(ctx, 0, false)
 	fastStatus := localFastMiss
-	if localStore := c.localStoreFor(addr, req); localStore != nil {
+	ranLocalFast := false
+	localStore := c.localStoreFor(addr, req)
+	if localStore != nil {
 		if cb.Executor() != nil {
 			if c.isLocalFastCandidate(localStore, req) &&
 				!(req.Type == tikvrpc.CmdGet && consumeSkipOnceLocalFastGet(ctx)) {
@@ -98,11 +101,19 @@ func (c *RPCClient) SendRequestAsync(ctx context.Context, addr string, req *tikv
 				return
 			}
 		} else {
+			remFast, fastBudgetErr := remainingAttemptBudget(ctx, attemptDeadline, hasDeadline)
+			if fastBudgetErr != nil && !c.closed.Load() {
+				getLocalCmdMetric(req.Type).err.Inc()
+				finishTrace()
+				invokeOrScheduleCallback(cb, nil, fastBudgetErr)
+				return
+			}
 			var (
 				fastResp *tikvrpc.Response
 				fastErr  error
 			)
-			fastResp, fastStatus, fastErr = c.sendRequestLocalFast(ctx, spanRPC, addr, req, 0, false, true)
+			ranLocalFast = true
+			fastResp, fastStatus, fastErr = c.sendRequestLocalFast(ctx, spanRPC, addr, req, remFast, hasDeadline, true)
 			if fastStatus == localFastHandled {
 				finishTrace()
 				if useCodec && fastErr == nil {
@@ -114,7 +125,18 @@ func (c *RPCClient) SendRequestAsync(ctx context.Context, addr string, req *tikv
 		}
 	}
 
-	tikvrpc.AttachContext(req, req.Context)
+	// Recompute remaining budget before attaching wire timeout or falling back
+	// to gRPC / generic local execution.
+	remAfterFast, budgetErr := remainingAttemptBudget(ctx, attemptDeadline, hasDeadline)
+	if budgetErr != nil && !c.closed.Load() {
+		if (ranLocalFast || localStore != nil) && fastStatus != localFastFallbackGRPC {
+			getLocalCmdMetric(req.Type).err.Inc()
+		}
+		finishTrace()
+		invokeOrScheduleCallback(cb, nil, budgetErr)
+		return
+	}
+	attachContextWithBudget(req, remAfterFast, hasDeadline)
 
 	// ToBatchCommandsRequest should be called after all modifications to req are done.
 	batchReq := req.ToBatchCommandsRequest()
@@ -141,10 +163,31 @@ func (c *RPCClient) SendRequestAsync(ctx context.Context, addr string, req *tikv
 		cb.Invoke(nil, err)
 		return
 	}
+	remPostPool, budgetErr := remainingAttemptBudget(ctx, attemptDeadline, hasDeadline)
+	if budgetErr != nil && !c.closed.Load() {
+		finishTrace()
+		invokeOrScheduleCallback(cb, nil, budgetErr)
+		return
+	}
+	if hasDeadline {
+		attachContextWithBudget(req, remPostPool, true)
+		batchReq = req.ToBatchCommandsRequest()
+		if batchReq == nil {
+			finishTrace()
+			cb.Invoke(nil, errors.New("unsupported request type: "+req.Type.String()))
+			return
+		}
+	}
 
 	if err := encodeRequestCmd(batchReq); err != nil {
 		finishTrace()
 		cb.Invoke(nil, err)
+		return
+	}
+	if _, budgetErr := remainingAttemptBudget(ctx, attemptDeadline, hasDeadline); budgetErr != nil && !c.closed.Load() {
+		releaseEncodedBatchCmd(batchReq)
+		finishTrace()
+		invokeOrScheduleCallback(cb, nil, budgetErr)
 		return
 	}
 	traceHandedOff = true

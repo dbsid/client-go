@@ -844,17 +844,19 @@ func (c *RPCClient) sendRequestAsyncLocal(
 	}
 	if c.closed.Load() {
 		finishTrace()
-		cb.Invoke(nil, errors.Errorf("rpcClient is closed"))
+		invokeOrScheduleCallback(cb, nil, errors.Errorf("rpcClient is closed"))
 		return true
 	}
-	if err := ctx.Err(); err != nil {
+	attemptDeadline, hasDeadline := computeAttemptDeadline(ctx, 0, false)
+	if _, budgetErr := remainingAttemptBudget(ctx, attemptDeadline, hasDeadline); budgetErr != nil {
+		getLocalCmdMetric(req.Type).err.Inc()
 		finishTrace()
-		cb.Invoke(nil, err)
+		invokeOrScheduleCallback(cb, nil, budgetErr)
 		return true
 	}
 	if err := encodeRequestCmd(batchReq); err != nil {
 		finishTrace()
-		cb.Invoke(nil, err)
+		invokeOrScheduleCallback(cb, nil, err)
 		return true
 	}
 	reqCopy := *req
@@ -914,44 +916,39 @@ func (c *RPCClient) sendRequestAsyncLocal(
 	if done.Load() {
 		stop()
 	}
+	attempt := &localAsyncAttempt{
+		client:          c,
+		addr:            addr,
+		storeID:         storeID,
+		reqCopy:         &reqCopy,
+		entry:           entry,
+		attemptDeadline: attemptDeadline,
+		hasDeadline:     hasDeadline,
+		fallbackPool:    &fallbackPool,
+		fallbackMetrics: &fallbackMetrics,
+		stopCancelWatch: stopCancelWatch,
+		finishTrace:     finishTrace,
+		releaseHold:     releaseHold,
+	}
 	task := localAsyncTask{
-		cancel: func(cancelErr error) {
-			defer releaseHold()
-			releaseEncodedBatchCmd(entry.req)
-			stopCancelWatch()
-			finishTrace()
-			if !entry.isCanceled() {
-				entry.error(cancelErr)
-			}
-		},
+		cancel: attempt.fail,
 		run: func() {
-			holdReleased := false
-			releaseOnce := func() {
-				if !holdReleased {
-					holdReleased = true
-					releaseHold()
-				}
-			}
-			defer releaseOnce()
-			if entry.isCanceled() {
-				releaseEncodedBatchCmd(entry.req)
-				stopCancelWatch()
-				finishTrace()
+			defer attempt.releaseOnce()
+			if attempt.abortIfCanceled() {
 				return
 			}
-			resp, fallback, err := callLocal(entry.ctx, store, entry.req, reqType, 0)
+			rem1, budgetErr := attempt.remainingBudget()
+			if budgetErr != nil {
+				getLocalCmdMetric(reqType).err.Inc()
+				attempt.fail(budgetErr)
+				return
+			}
+			resp, fallback, err := callLocal(entry.ctx, store, entry.req, reqType, rem1)
 			if fallback {
-				if entry.isCanceled() {
-					releaseEncodedBatchCmd(entry.req)
-					stopCancelWatch()
-					finishTrace()
-					return
-				}
-				c.queueBatchEntry(addr, storeID, entry, &fallbackPool, &fallbackMetrics)
+				attempt.fallbackToGRPC()
 				return
 			}
-			stopCancelWatch()
-			releaseOnce()
+			attempt.completeLocalCall()
 			if entry.isCanceled() {
 				finishTrace()
 				return
@@ -970,13 +967,7 @@ func (c *RPCClient) sendRequestAsyncLocal(
 		},
 	}
 	if submitErr := c.getLocalAsyncPool().submit(ctx, task); submitErr != nil {
-		releaseEncodedBatchCmd(entry.req)
-		stopCancelWatch()
-		finishTrace()
-		releaseHold()
-		if !entry.isCanceled() {
-			entry.error(submitErr)
-		}
+		attempt.fail(submitErr)
 	}
 	return true
 }
@@ -989,21 +980,121 @@ func invokeOrScheduleCallback(cb async.Callback[*tikvrpc.Response], resp *tikvrp
 	}
 }
 
-// queueBatchEntry sends an encoded entry through the gRPC batch connection
-// to addr.
-func (c *RPCClient) queueBatchEntry(
-	addr string,
+// localAsyncAttempt centralizes attempt deadline enforcement, pooled encoding
+// buffer cleanup, cancel-watcher / trace / transport-hold lifecycle, and
+// post-pool wire budget re-encoding for an asynchronous local-store send and
+// its gRPC fallback path.
+type localAsyncAttempt struct {
+	client          *RPCClient
+	addr            string
+	storeID         uint64
+	reqCopy         *tikvrpc.Request
+	entry           *batchCommandsEntry
+	attemptDeadline time.Time
+	hasDeadline     bool
+	fallbackPool    *atomic.Pointer[connPool]
+	fallbackMetrics *atomic.Pointer[storeMetrics]
+	stopCancelWatch func()
+	finishTrace     func()
+	releaseHold     func()
+	holdOnce        sync.Once
+}
+
+func (a *localAsyncAttempt) releaseOnce() {
+	if a.releaseHold != nil {
+		a.holdOnce.Do(a.releaseHold)
+	}
+}
+
+func (a *localAsyncAttempt) completeLocalCall() {
+	a.stopCancelWatch()
+	a.releaseOnce()
+}
+
+func (a *localAsyncAttempt) remainingBudget() (time.Duration, error) {
+	return remainingAttemptBudget(a.entry.ctx, a.attemptDeadline, a.hasDeadline)
+}
+
+func (a *localAsyncAttempt) abortIfCanceled() bool {
+	if !a.entry.isCanceled() {
+		return false
+	}
+	releaseEncodedBatchCmd(a.entry.req)
+	a.stopCancelWatch()
+	a.finishTrace()
+	a.releaseOnce()
+	return true
+}
+
+func (a *localAsyncAttempt) fail(err error) {
+	releaseEncodedBatchCmd(a.entry.req)
+	a.stopCancelWatch()
+	a.finishTrace()
+	a.releaseOnce()
+	if !a.entry.isCanceled() {
+		a.entry.error(err)
+	}
+}
+
+func isBatchCmdEncoded(req *tikvpb.BatchCommandsRequest_Request) bool {
+	if req == nil {
+		return false
+	}
+	enc, ok := req.Cmd.(*encodedBatchCmd)
+	return ok && enc != nil && enc.data != nil
+}
+
+// fallbackToGRPC acquires the gRPC batch connection pool first and then
+// recomputes the remaining attempt budget so time spent waiting on the
+// client/pool lock is deducted from the MaxExecutionDurationMs encoded onto the
+// wire, without mutating the caller's original request Context.
+func (a *localAsyncAttempt) fallbackToGRPC() {
+	if a.abortIfCanceled() {
+		return
+	}
+	connPool, err := a.client.getConnPool(a.addr, true)
+	if err != nil {
+		a.fail(err)
+		return
+	}
+	if a.abortIfCanceled() {
+		return
+	}
+	remPostPool, budgetErr := a.remainingBudget()
+	if budgetErr != nil {
+		a.fail(budgetErr)
+		return
+	}
+	if a.hasDeadline || !isBatchCmdEncoded(a.entry.req) {
+		releaseEncodedBatchCmd(a.entry.req)
+		if a.hasDeadline || a.entry.req == nil {
+			attachContextWithBudget(a.reqCopy, remPostPool, a.hasDeadline)
+			batchReq := a.reqCopy.ToBatchCommandsRequest()
+			if batchReq == nil {
+				a.fail(errors.New("unsupported request type: " + a.reqCopy.Type.String()))
+				return
+			}
+			a.entry.req = batchReq
+		}
+		if encErr := encodeRequestCmd(a.entry.req); encErr != nil {
+			a.fail(encErr)
+			return
+		}
+	}
+	if _, postEncErr := a.remainingBudget(); postEncErr != nil {
+		a.fail(postEncErr)
+		return
+	}
+	a.client.queueBatchEntryToPool(connPool, a.storeID, a.entry, a.fallbackPool, a.fallbackMetrics)
+}
+
+func (c *RPCClient) queueBatchEntryToPool(
+	connPool *connPool,
 	storeID uint64,
 	entry *batchCommandsEntry,
 	fallbackPool *atomic.Pointer[connPool],
 	smPtr *atomic.Pointer[storeMetrics],
 ) {
-	connPool, err := c.getConnPool(addr, true)
-	if err != nil {
-		releaseEncodedBatchCmd(entry.req)
-		entry.error(err)
-		return
-	}
 	sm := connPool.getStoreMetrics(storeID)
 	entry.batchRequestMetrics = sm.batchReqStage
 	smPtr.Store(sm)

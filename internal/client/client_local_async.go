@@ -440,13 +440,14 @@ func (c *RPCClient) sendRequestAsyncLocalFast(
 	}
 	if c.closed.Load() {
 		finishTrace()
-		cb.Invoke(nil, errors.Errorf("rpcClient is closed"))
+		invokeOrScheduleCallback(cb, nil, errors.Errorf("rpcClient is closed"))
 		return
 	}
-	if err := ctx.Err(); err != nil {
+	attemptDeadline, hasDeadline := computeAttemptDeadline(ctx, 0, false)
+	if _, budgetErr := remainingAttemptBudget(ctx, attemptDeadline, hasDeadline); budgetErr != nil {
 		getLocalCmdMetric(req.Type).err.Inc()
 		finishTrace()
-		cb.Invoke(nil, errors.WithStack(err))
+		invokeOrScheduleCallback(cb, nil, budgetErr)
 		return
 	}
 
@@ -516,44 +517,39 @@ func (c *RPCClient) sendRequestAsyncLocalFast(
 		stop()
 	}
 
+	attempt := &localAsyncAttempt{
+		client:          c,
+		addr:            addr,
+		storeID:         storeID,
+		reqCopy:         &reqCopy,
+		entry:           entry,
+		attemptDeadline: attemptDeadline,
+		hasDeadline:     hasDeadline,
+		fallbackPool:    &fallbackPool,
+		fallbackMetrics: &fallbackMetrics,
+		stopCancelWatch: stopCancelWatch,
+		finishTrace:     finishTrace,
+		releaseHold:     releaseHold,
+	}
 	task := localAsyncTask{
-		cancel: func(cancelErr error) {
-			defer releaseHold()
-			stopCancelWatch()
-			finishTrace()
-			if !entry.isCanceled() {
-				entry.error(cancelErr)
-			}
-		},
+		cancel: attempt.fail,
 		run: func() {
-			holdReleased := false
-			releaseOnce := func() {
-				if !holdReleased {
-					holdReleased = true
-					releaseHold()
-				}
-			}
-			defer releaseOnce()
+			defer attempt.releaseOnce()
 
-			if entry.isCanceled() {
-				stopCancelWatch()
-				finishTrace()
+			if attempt.abortIfCanceled() {
 				return
 			}
-			if err := entry.ctx.Err(); err != nil {
+			rem1, budgetErr := attempt.remainingBudget()
+			if budgetErr != nil {
 				getLocalCmdMetric(reqType).err.Inc()
-				stopCancelWatch()
-				finishTrace()
-				releaseOnce()
-				entry.error(errors.WithStack(err))
+				attempt.fail(budgetErr)
 				return
 			}
 
 			fastStart.Store(time.Now().UnixNano())
-			fastResp, fastStatus, fastErr := c.sendRequestLocalFastWithMode(entry.ctx, nil, addr, &reqCopy, 0, false, false, true)
+			fastResp, fastStatus, fastErr := c.sendRequestLocalFastWithMode(entry.ctx, nil, addr, &reqCopy, rem1, hasDeadline, false, true)
 			if fastStatus == localFastHandled {
-				stopCancelWatch()
-				releaseOnce()
+				attempt.completeLocalCall()
 				if entry.isCanceled() {
 					finishTrace()
 					return
@@ -562,54 +558,35 @@ func (c *RPCClient) sendRequestAsyncLocalFast(
 				return
 			}
 
-			if entry.isCanceled() {
-				stopCancelWatch()
-				finishTrace()
+			if attempt.abortIfCanceled() {
+				return
+			}
+			rem2, budgetErr := attempt.remainingBudget()
+			if budgetErr != nil {
+				getLocalCmdMetric(reqType).err.Inc()
+				attempt.fail(budgetErr)
 				return
 			}
 
-			tikvrpc.AttachContext(&reqCopy, reqCopy.Context)
+			attachContextWithBudget(&reqCopy, rem2, hasDeadline)
 			batchReq := reqCopy.ToBatchCommandsRequest()
 			if batchReq == nil {
-				stopCancelWatch()
-				finishTrace()
-				releaseOnce()
-				entry.error(errors.New("unsupported request type: " + reqType.String()))
+				attempt.fail(errors.New("unsupported request type: " + reqType.String()))
 				return
 			}
 			entry.req = batchReq
 
 			if fastStatus == localFastFallbackGRPC {
-				if err := encodeRequestCmd(entry.req); err != nil {
-					stopCancelWatch()
-					finishTrace()
-					releaseOnce()
-					entry.error(err)
-					return
-				}
-				if entry.isCanceled() {
-					releaseEncodedBatchCmd(entry.req)
-					stopCancelWatch()
-					finishTrace()
-					return
-				}
-				c.queueBatchEntry(addr, storeID, entry, &fallbackPool, &fallbackMetrics)
+				attempt.fallbackToGRPC()
 				return
 			}
 
-			resp, fallback, err := callLocal(entry.ctx, store, entry.req, reqType, 0)
+			resp, fallback, err := callLocal(entry.ctx, store, entry.req, reqType, rem2)
 			if fallback {
-				if entry.isCanceled() {
-					releaseEncodedBatchCmd(entry.req)
-					stopCancelWatch()
-					finishTrace()
-					return
-				}
-				c.queueBatchEntry(addr, storeID, entry, &fallbackPool, &fallbackMetrics)
+				attempt.fallbackToGRPC()
 				return
 			}
-			stopCancelWatch()
-			releaseOnce()
+			attempt.completeLocalCall()
 			if entry.isCanceled() {
 				finishTrace()
 				return
@@ -629,11 +606,6 @@ func (c *RPCClient) sendRequestAsyncLocalFast(
 	}
 
 	if submitErr := c.getLocalAsyncPool().submit(ctx, task); submitErr != nil {
-		stopCancelWatch()
-		finishTrace()
-		releaseHold()
-		if !entry.isCanceled() {
-			entry.error(submitErr)
-		}
+		attempt.fail(submitErr)
 	}
 }
