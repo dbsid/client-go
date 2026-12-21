@@ -160,10 +160,12 @@ func WrapErrConn(err error, pool *connPool) error {
 }
 
 type option struct {
-	gRPCDialOptions []grpc.DialOption
-	security        config.Security
-	dialTimeout     time.Duration
-	codec           apicodec.Codec
+	gRPCDialOptions      []grpc.DialOption
+	security             config.Security
+	dialTimeout          time.Duration
+	codec                apicodec.Codec
+	localAsyncMaxWorkers int
+	localAsyncMaxQueue   int
 	// localStore serves requests to an in-process TiKV without gRPC.
 	localStore    LocalStore
 	localStoreSet bool
@@ -217,6 +219,7 @@ type RPCClient struct {
 	connMonitor *connMonitor
 
 	eventListener *atomic.Pointer[ClientEventListener]
+	localAsync    atomic.Pointer[localAsyncPool]
 }
 
 var _ Client = &RPCClient{}
@@ -321,6 +324,7 @@ func (c *RPCClient) closeConns() {
 		}
 	}
 	c.Unlock()
+	c.closeLocalAsyncPool()
 }
 
 func (c *RPCClient) recycleIdleConnArray() {

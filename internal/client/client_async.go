@@ -84,20 +84,34 @@ func (c *RPCClient) SendRequestAsync(ctx context.Context, addr string, req *tikv
 		}
 	}
 
-	// tidb-one: fast zero-protobuf synchronous local path before AttachContext,
-	// ToBatchCommandsRequest, context.AfterFunc, and goroutine spawn.
-	fastResp, fastStatus, fastErr := c.sendRequestLocalFast(ctx, spanRPC, addr, req, 0, false, true)
-	if fastStatus == localFastHandled {
-		finishTrace()
-		if useCodec && fastErr == nil {
-			fastResp, fastErr = c.option.codec.DecodeResponse(req, fastResp)
-		}
+	// tidb-one: dispatch local fast reads asynchronously through a bounded
+	// cancellable worker pool when an Executor (e.g. multi-region BatchGet
+	// RunLoop) is provided so submission never blocks subsequent batches,
+	// while preserving the inline zero-overhead fast path for nil-executor callers.
+	fastStatus := localFastMiss
+	if localStore := c.localStoreFor(addr, req); localStore != nil {
 		if cb.Executor() != nil {
-			cb.Schedule(fastResp, fastErr)
+			if c.isLocalFastCandidate(localStore, req) &&
+				!(req.Type == tikvrpc.CmdGet && consumeSkipOnceLocalFastGet(ctx)) {
+				traceHandedOff = true
+				c.sendRequestAsyncLocalFast(ctx, localStore, addr, req, cb, regionRPC, spanRPC, useCodec)
+				return
+			}
 		} else {
-			cb.Invoke(fastResp, fastErr)
+			var (
+				fastResp *tikvrpc.Response
+				fastErr  error
+			)
+			fastResp, fastStatus, fastErr = c.sendRequestLocalFast(ctx, spanRPC, addr, req, 0, false, true)
+			if fastStatus == localFastHandled {
+				finishTrace()
+				if useCodec && fastErr == nil {
+					fastResp, fastErr = c.option.codec.DecodeResponse(req, fastResp)
+				}
+				cb.Invoke(fastResp, fastErr)
+				return
+			}
 		}
-		return
 	}
 
 	tikvrpc.AttachContext(req, req.Context)
@@ -205,6 +219,9 @@ func (c *RPCClient) SendRequestAsync(ctx context.Context, addr string, req *tikv
 	case <-ctx.Done():
 		// will be fulfilled by the after callback of ctx.
 	case <-batchConn.closed:
+		if stop != nil {
+			stop()
+		}
 		logutil.Logger(ctx).Debug("async send request cancelled (conn closed)", zap.String("to", addr))
 		cb.Invoke(nil, errors.New("batchConn closed"))
 	}

@@ -550,22 +550,50 @@ func (s *RegionRequestSender) SendReqAsync(
 	runLimiterAsync := req.RequestAttemptLimiter != nil
 	sendFirstAttempt := func() {
 		var (
-			cancels = make([]context.CancelFunc, 0, 4)
-			ctx     = bo.GetCtx()
-			hookCtx = ctx
+			capacityCancels = make([]context.CancelFunc, 0, 2)
+			ctxCancels      = make([]context.CancelFunc, 0, 2)
+			parentCtx       = bo.GetCtx()
+			ctx             = parentCtx
+			hookCtx         = ctx
 			// Keep the historical async timing baseline when no limiter is installed.
 			// When there is a limiter, reset it after the limiter returns so its wait
 			// time is excluded from RPC runtime statistics.
 			rpcStart = startTime
+
+			releaseCapOnce sync.Once
+			cancelCtxOnce  sync.Once
+			stopParentFn   atomic.Pointer[func() bool]
 		)
 		finishBeforeSend := cb.Invoke
 		if runLimiterAsync {
 			finishBeforeSend = cb.Schedule
 		}
-		cancelAll := func() {
-			for i := len(cancels) - 1; i >= 0; i-- {
-				cancels[i]()
-			}
+		releaseCapacity := func() {
+			releaseCapOnce.Do(func() {
+				for i := len(capacityCancels) - 1; i >= 0; i-- {
+					capacityCancels[i]()
+				}
+			})
+		}
+		cancelAttemptCtx := func() {
+			cancelCtxOnce.Do(func() {
+				if stop := stopParentFn.Load(); stop != nil {
+					(*stop)()
+				}
+				for i := len(ctxCancels) - 1; i >= 0; i-- {
+					ctxCancels[i]()
+				}
+			})
+		}
+		cleanupAll := func() {
+			cancelAttemptCtx()
+			releaseCapacity()
+		}
+
+		if err := parentCtx.Err(); err != nil {
+			state.vars.err = errors.WithStack(err)
+			finishBeforeSend(state.toResponseExt())
+			return
 		}
 
 		releaseAttempt, err := state.acquireRequestAttemptToken()
@@ -575,29 +603,34 @@ func (s *RegionRequestSender) SendReqAsync(
 			return
 		}
 		if releaseAttempt != nil {
-			cancels = append(cancels, releaseAttempt)
+			capacityCancels = append(capacityCancels, releaseAttempt)
 		}
 		if runLimiterAsync {
 			rpcStart = time.Now()
 		}
+		targetStore := state.vars.rpcCtx.Store
 		if limit := kv.StoreLimit.Load(); limit > 0 {
-			if state.vars.err = s.getStoreToken(state.vars.rpcCtx.Store, limit); state.vars.err != nil {
-				cancelAll()
+			if state.vars.err = s.getStoreToken(targetStore, limit); state.vars.err != nil {
+				cleanupAll()
 				finishBeforeSend(state.toResponseExt())
 				return
 			}
-			cancels = append(cancels, func() { s.releaseStoreToken(state.vars.rpcCtx.Store) })
+			capacityCancels = append(capacityCancels, func() { s.releaseStoreToken(targetStore) })
 		}
 		if rawHook := ctx.Value(RPCCancellerCtxKey{}); rawHook != nil {
 			var cancel context.CancelFunc
 			ctx, cancel = rawHook.(*RPCCanceller).WithCancel(ctx)
-			cancels = append(cancels, cancel)
+			ctxCancels = append(ctxCancels, cancel)
 			hookCtx = ctx
 		}
 		if timeout > 0 {
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithTimeout(ctx, timeout)
-			cancels = append(cancels, cancel)
+			ctxCancels = append(ctxCancels, cancel)
+		}
+		if len(ctxCancels) > 0 {
+			stopParent := context.AfterFunc(parentCtx, cancelAttemptCtx)
+			stopParentFn.Store(&stopParent)
 		}
 
 		sendToAddr := state.vars.rpcCtx.Addr
@@ -608,15 +641,19 @@ func (s *RegionRequestSender) SendReqAsync(
 			sendToAddr = state.vars.rpcCtx.ProxyAddr
 		}
 
-		state.vars.blamedAtSend = storeBlamesRequestGroup(state.vars.rpcCtx.Store, req)
-		s.client.SendRequestAsync(ctx, sendToAddr, req, async.NewCallback(cb.Executor(), func(resp *tikvrpc.Response, err error) {
+		state.vars.blamedAtSend = storeBlamesRequestGroup(targetStore, req)
+		ctx, releaseInitial := client.WithAsyncTransportCompletion(ctx, releaseCapacity)
+		innerCb := async.NewCallback(cb.Executor(), func(resp *tikvrpc.Response, err error) {
 			state.vars.sendTimes++
 			canceled := err != nil && hookCtx.Err() != nil && errors.Cause(hookCtx.Err()) == context.Canceled
 			var execDetails *util.ExecDetails
 			if val := ctx.Value(util.ExecDetailsKey); val != nil {
 				execDetails = val.(*util.ExecDetails)
 			}
-			if state.handleAsyncResponse(rpcStart, canceled, resp, err, execDetails, cancels...) {
+			// Store and limiter capacity is released through the transport
+			// tracker, not here: a local call still running after this
+			// attempt timed out or was canceled keeps its hold until it ends.
+			if state.handleAsyncResponse(rpcStart, canceled, resp, err, execDetails, cancelAttemptCtx, releaseInitial) {
 				finishBeforeSend(state.toResponseExt())
 				return
 			}
@@ -629,7 +666,15 @@ func (s *RegionRequestSender) SendReqAsync(
 				}
 				cb.Schedule(state.toResponseExt())
 			})
-		}))
+		})
+		s.client.SendRequestAsync(ctx, sendToAddr, req, &transportCompletionCallback{
+			Callback:  innerCb,
+			onFulfill: releaseInitial,
+		})
+		client.RegisterAsyncCancelHook(parentCtx, func() {
+			cancelAttemptCtx()
+			releaseInitial()
+		})
 	}
 	if runLimiterAsync {
 		// RequestAttemptLimiter may block. If this executor is backed by a
@@ -640,6 +685,21 @@ func (s *RegionRequestSender) SendReqAsync(
 	} else {
 		sendFirstAttempt()
 	}
+}
+
+type transportCompletionCallback struct {
+	async.Callback[*tikvrpc.Response]
+	onFulfill func()
+}
+
+func (c *transportCompletionCallback) Invoke(val *tikvrpc.Response, err error) {
+	c.onFulfill()
+	c.Callback.Invoke(val, err)
+}
+
+func (c *transportCompletionCallback) Schedule(val *tikvrpc.Response, err error) {
+	c.onFulfill()
+	c.Callback.Schedule(val, err)
 }
 
 func (s *RegionRequestSender) recordRPCAccessInfo(req *tikvrpc.Request, rpcCtx *RPCContext, err string) {

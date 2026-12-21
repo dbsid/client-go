@@ -16,6 +16,7 @@ package txnsnapshot
 
 import (
 	"sync"
+	"sync/atomic"
 
 	"github.com/pingcap/kvproto/pkg/errorpb"
 	"github.com/pkg/errors"
@@ -31,16 +32,37 @@ import (
 	"go.uber.org/zap"
 )
 
-type poolWrapper struct {
-	pool interface{ Go(func()) error }
+type trackedPoolWrapper struct {
+	pool   interface{ Go(func()) error }
+	mu     sync.Mutex
+	closed bool
+	wg     sync.WaitGroup
 }
 
-func (p *poolWrapper) Go(f func()) {
-	err := p.pool.Go(f)
-	if err != nil {
-		// fallback to native go
-		go f()
+func (p *trackedPoolWrapper) Go(f func()) {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
 	}
+	p.wg.Add(1)
+	p.mu.Unlock()
+
+	run := func() {
+		defer p.wg.Done()
+		f()
+	}
+	if err := p.pool.Go(run); err != nil {
+		// fallback to native go
+		go run()
+	}
+}
+
+func (p *trackedPoolWrapper) closeAndWait() {
+	p.mu.Lock()
+	p.closed = true
+	p.mu.Unlock()
+	p.wg.Wait()
 }
 
 func (s *KVSnapshot) asyncBatchGetByRegions(
@@ -51,24 +73,42 @@ func (s *KVSnapshot) asyncBatchGetByRegions(
 	collectF func(k []byte, v kv.ValueEntry),
 ) (err error) {
 	var (
-		runloop      = async.NewRunLoop()
-		completed    = 0
-		retryWorkers sync.WaitGroup
-		lastForkedBo *retry.Backoffer
+		runloop         = async.NewRunLoop()
+		completed       = 0
+		submitted       = 0
+		lastForkedBo    *retry.Backoffer
+		stopped         atomic.Bool
+		collectorMu     sync.Mutex
+		collectorClosed bool
 	)
-	runloop.Pool = &poolWrapper{pool: s.store}
-	forkedBo, cancel := bo.Fork()
-	for i, batch1 := range batches {
-		var backoffer *retry.Backoffer
-		if i == len(batches)-1 {
-			backoffer = forkedBo
-		} else {
-			backoffer = forkedBo.Clone()
+	trackedPool := &trackedPoolWrapper{pool: s.store}
+	runloop.Pool = trackedPool
+
+	safeCollectF := func(k []byte, v kv.ValueEntry) {
+		collectorMu.Lock()
+		if !collectorClosed {
+			collectF(k, v)
 		}
+		collectorMu.Unlock()
+	}
+
+	forkedBo, cancel := bo.Fork()
+	forkCtx, drainAsyncCancel := client.WithAsyncCancelRegistry(forkedBo.GetCtx())
+	forkedBo.SetCtx(forkCtx)
+	for _, batch1 := range batches {
+		if ctxErr := bo.GetCtx().Err(); ctxErr != nil {
+			err = errors.WithStack(ctxErr)
+			break
+		}
+		backoffer := forkedBo.Clone()
 		batch := batch1
-		s.tryBatchGetSingleRegionUsingAsyncAPI(backoffer, batch, readTier, opt, collectF, &retryWorkers, async.NewCallback(runloop, func(_ struct{}, e error) {
-			// The callback is designed to be executed in the runloop's goroutine thus it should be safe to update the
-			// following variables without locks.
+		submitted++
+		s.tryBatchGetSingleRegionUsingAsyncAPI(backoffer, batch, readTier, opt, safeCollectF, &stopped, async.NewCallback(runloop, func(_ struct{}, e error) {
+			if stopped.Load() {
+				return
+			}
+			// The callback is executed on the runloop goroutine while stopped is false,
+			// so updating these request-local variables is race-free.
 			completed++
 			lastForkedBo = backoffer
 			if e != nil {
@@ -79,16 +119,23 @@ func (s *KVSnapshot) asyncBatchGetByRegions(
 			}
 		}))
 	}
-	for completed < len(batches) {
+	for completed < submitted {
 		if _, e := runloop.Exec(bo.GetCtx()); e != nil {
 			err = errors.WithStack(e)
 			break
 		}
 	}
-	// Cancel any work that is still in flight, then wait until it can no longer
-	// collect results or update stats owned by this BatchGet request.
+	// Seal caller-owned result collector and snapshot stats before canceling
+	// forked backoffers and waiting for any background retry workers.
+	stopped.Store(true)
+	collectorMu.Lock()
+	collectorClosed = true
+	collectorMu.Unlock()
 	cancel()
-	retryWorkers.Wait()
+	trackedPool.closeAndWait()
+	if completed < submitted {
+		drainAsyncCancel()
+	}
 	if lastForkedBo != nil {
 		bo.UpdateUsingForked(lastForkedBo)
 	}
@@ -101,7 +148,7 @@ func (s *KVSnapshot) tryBatchGetSingleRegionUsingAsyncAPI(
 	readTier int,
 	opt kv.BatchGetOptions,
 	collectF func(k []byte, v kv.ValueEntry),
-	retryWorkers *sync.WaitGroup,
+	stopped *atomic.Bool,
 	cb async.Callback[struct{}],
 ) {
 	cli := NewClientHelper(s.store, &s.resolvedLocks, &s.committedLocks, false)
@@ -109,7 +156,9 @@ func (s *KVSnapshot) tryBatchGetSingleRegionUsingAsyncAPI(
 	if s.mu.stats != nil {
 		cli.Stats = locate.NewRegionRequestRuntimeStats()
 		cb.Inject(func(res struct{}, err error) (struct{}, error) {
-			s.mergeRegionRequestStats(cli.Stats)
+			if !stopped.Load() {
+				s.mergeRegionRequestStats(cli.Stats)
+			}
 			return res, err
 		})
 	}
@@ -154,6 +203,9 @@ func (s *KVSnapshot) tryBatchGetSingleRegionUsingAsyncAPI(
 	}
 
 	onResp := func(resp *tikvrpc.ResponseExt, err error) {
+		if stopped.Load() {
+			return
+		}
 		if err != nil {
 			cb.Invoke(struct{}{}, err)
 			metrics.AsyncBatchGetCounterWithOtherError.Inc()
@@ -167,16 +219,16 @@ func (s *KVSnapshot) tryBatchGetSingleRegionUsingAsyncAPI(
 			return
 		}
 		if regionErr != nil {
-			retryWorkers.Add(1)
 			cb.Executor().Go(func() {
+				if stopped.Load() {
+					return
+				}
 				growStackForBatchGetWorker()
 				hints := txnlock.NewLockHintsInRequest(req.ResolvedLocks, req.CommittedLocks)
 				err := s.retryBatchGetSingleRegionAfterAsyncAPI(bo, cli, batch, readTier, req.ReadType, hints, regionErr, nil, opt, collectF)
-				// Finish request-owned processing before scheduling the completion.
-				// Schedule may race with RunLoop cancellation, but it no longer
-				// accesses this request's result collector or snapshot stats.
-				retryWorkers.Done()
-				cb.Schedule(struct{}{}, err)
+				if !stopped.Load() {
+					cb.Schedule(struct{}{}, err)
+				}
 			})
 			metrics.AsyncBatchGetCounterWithRegionError.Inc()
 			return
@@ -189,14 +241,16 @@ func (s *KVSnapshot) tryBatchGetSingleRegionUsingAsyncAPI(
 			return
 		}
 		if len(lockInfo.lockedKeys) > 0 {
-			retryWorkers.Add(1)
 			cb.Executor().Go(func() {
+				if stopped.Load() {
+					return
+				}
 				growStackForBatchGetWorker()
 				hints := txnlock.NewLockHintsInRequest(req.ResolvedLocks, req.CommittedLocks)
 				err := s.retryBatchGetSingleRegionAfterAsyncAPI(bo, cli, batch, readTier, req.ReadType, hints, nil, lockInfo, opt, collectF)
-				// See the Region-error retry path above.
-				retryWorkers.Done()
-				cb.Schedule(struct{}{}, err)
+				if !stopped.Load() {
+					cb.Schedule(struct{}{}, err)
+				}
 			})
 			metrics.AsyncBatchGetCounterWithLockError.Inc()
 			return
