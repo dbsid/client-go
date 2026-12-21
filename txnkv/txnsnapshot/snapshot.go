@@ -1043,6 +1043,7 @@ func (s *KVSnapshot) tryLocalGetDirectLocked(ctx context.Context, k []byte, opt 
 	}
 	elapsed := time.Since(start)
 	client.RecordLocalDirectCmdOK(tikvrpc.CmdGet, elapsed)
+	client.MaybeSampleLocalHealthFeedback(s.store.GetTiKVClient(), directStore, tikvrpc.CmdGet)
 	if stmtExec := ctx.Value(util.ExecDetailsKey); stmtExec != nil {
 		if execDetails, ok := stmtExec.(*util.ExecDetails); ok {
 			atomic.AddInt64(&execDetails.WaitKVRespDuration, int64(elapsed))

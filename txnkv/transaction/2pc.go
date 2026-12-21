@@ -2320,6 +2320,7 @@ func (c *twoPhaseCommitter) tryLocalOnePCPrewriteDirect(ctx context.Context, bo 
 		}
 	}
 	_ = client.EndLocalDirectPrewriteRC(bo.GetCtx(), rcState, resp)
+	client.MaybeSampleLocalHealthFeedback(c.store.GetTiKVClient(), directStore, tikvrpc.CmdPrewrite)
 
 	c.prewriteTotalReqNum = 1
 	cd := c.getDetail()
