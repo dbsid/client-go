@@ -2356,19 +2356,6 @@ func (c *twoPhaseCommitter) tryLocalOnePCPrewriteDirect(ctx context.Context, bo 
 	reqBegin := time.Now()
 	resp := &sc.resp
 	handled, err := directStore.CallPrewriteDirectSync(bo.GetCtx(), req, resp)
-	if !handled {
-		if prewriteRCErr != nil && err != nil && errors.Is(err, prewriteRCErr) {
-			client.AbortLocalDirectPrewriteRC(rcState)
-			client.RecordLocalDirectCmdErr(tikvrpc.CmdPrewrite)
-			return true, client.LocalDirectFallbackRC{}, prewriteRCErr
-		}
-		if preErr, ok := client.UnwrapLocalPreSubmitError(err); ok {
-			client.AbortLocalDirectPrewriteRC(rcState)
-			client.RecordLocalDirectCmdErr(tikvrpc.CmdPrewrite)
-			return true, client.LocalDirectFallbackRC{}, preErr
-		}
-		return false, rcState.FallbackRC(), nil
-	}
 	if err != nil {
 		if errors.Is(err, client.ErrLocalStoreUnavailable) {
 			client.RecordLocalDirectCmdFallback(tikvrpc.CmdPrewrite)
@@ -2389,15 +2376,34 @@ func (c *twoPhaseCommitter) tryLocalOnePCPrewriteDirect(ctx context.Context, bo 
 			_ = ensurePrewriteRC()
 		}
 		client.CommitLocalDirectPrewriteEscrow(rcState)
-		// Once submitted to local Raft, any error (including caller context
-		// cancel/timeout) leaves the 1PC outcome undetermined.
-		if atomic.LoadUint32(&c.prewriteCancelled) == 0 {
-			c.setUndeterminedErr(err)
-		}
-		return true, client.LocalDirectFallbackRC{}, err
+		// Any error not proven pre-submit (including post-submit timeout/cancel,
+		// outer FFI unwind, or unrecognized status code, regardless of handled or
+		// prewriteCancelled) leaves the single-phase 1PC outcome undetermined and
+		// must never fall back to 2PC or another transport.
+		c.setUndeterminedErr(err)
+		return true, client.LocalDirectFallbackRC{}, errors.WithStack(tikverr.ErrResultUndetermined)
 	}
-	if !resp.HasConflict && resp.OnePcCommitTS == 0 {
+	if !handled {
 		return false, rcState.FallbackRC(), nil
+	}
+	// A commit TS below the request's MinCommitTS (always above StartVersion)
+	// or above a set MaxCommitTS cannot come from a correct 1PC: the write may
+	// have been applied at some TS, so the result is undetermined.
+	invalidTS := !resp.HasConflict && resp.OnePcCommitTS != 0 &&
+		(resp.OnePcCommitTS < req.MinCommitTS || resp.OnePcCommitTS <= req.StartVersion ||
+			(req.MaxCommitTS != 0 && resp.OnePcCommitTS > req.MaxCommitTS))
+	if (!resp.HasConflict && resp.OnePcCommitTS == 0) || (resp.HasConflict && resp.OnePcCommitTS != 0) || invalidTS {
+		client.RecordLocalDirectCmdErr(tikvrpc.CmdPrewrite)
+		if !rcState.Active() {
+			_ = ensurePrewriteRC()
+		}
+		client.CommitLocalDirectPrewriteEscrow(rcState)
+		invalidErr := errors.Errorf(
+			"local direct 1PC prewrite returned invalid result (has_conflict=%v, one_pc_commit_ts=%d, start_ts=%d, min_commit_ts=%d, max_commit_ts=%d)",
+			resp.HasConflict, resp.OnePcCommitTS, req.StartVersion, req.MinCommitTS, req.MaxCommitTS,
+		)
+		c.setUndeterminedErr(invalidErr)
+		return true, client.LocalDirectFallbackRC{}, errors.WithStack(tikverr.ErrResultUndetermined)
 	}
 
 	if err := ensurePrewriteRC(); err != nil {
