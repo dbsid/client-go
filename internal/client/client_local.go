@@ -575,6 +575,19 @@ func (c *RPCClient) sendRequestLocalFast(
 	hasTimeout bool,
 	traceRegionStarted bool,
 ) (resp *tikvrpc.Response, status localFastStatus, err error) {
+	return c.sendRequestLocalFastWithMode(ctx, spanRPC, addr, req, timeout, hasTimeout, traceRegionStarted, false)
+}
+
+func (c *RPCClient) sendRequestLocalFastWithMode(
+	ctx context.Context,
+	spanRPC opentracing.Span,
+	addr string,
+	req *tikvrpc.Request,
+	timeout time.Duration,
+	hasTimeout bool,
+	traceRegionStarted bool,
+	deferPostActions bool,
+) (resp *tikvrpc.Response, status localFastStatus, err error) {
 	switch req.Type {
 	case tikvrpc.CmdGet, tikvrpc.CmdBatchGet, tikvrpc.CmdPessimisticLock, tikvrpc.CmdCop:
 	default:
@@ -710,12 +723,14 @@ func (c *RPCClient) sendRequestLocalFast(
 	c.maybeLocalHealthFeedback(store, req.Type, rpcResp)
 	m.ok.Inc()
 	m.dur.Observe(time.Since(start).Seconds())
-	if rpcResp != nil && !resourcecontrol.ShouldBypass(req) {
-		collectRUV2FromExecDetails(ctx, rpcResp.GetExecDetailsV2())
-	}
-	if spanRPC != nil && util.TraceExecDetailsEnabled(ctx) {
-		if si := buildSpanInfoFromResp(rpcResp); si != nil {
-			si.addTo(spanRPC, start)
+	if !deferPostActions {
+		if rpcResp != nil && !resourcecontrol.ShouldBypass(req) {
+			collectRUV2FromExecDetails(ctx, rpcResp.GetExecDetailsV2())
+		}
+		if spanRPC != nil && util.TraceExecDetailsEnabled(ctx) {
+			if si := buildSpanInfoFromResp(rpcResp); si != nil {
+				si.addTo(spanRPC, start)
+			}
 		}
 	}
 	return rpcResp, localFastHandled, nil
@@ -796,13 +811,36 @@ func (c *RPCClient) sendRequestAsyncLocal(
 	if store == nil {
 		return false
 	}
+	var (
+		traceMu       sync.Mutex
+		traceFinished bool
+		traceOnce     sync.Once
+	)
+	finishTraceLocked := func() {
+		traceFinished = true
+		traceOnce.Do(func() {
+			if spanRPC != nil {
+				spanRPC.Finish()
+			}
+			if regionRPC != nil {
+				regionRPC.End()
+			}
+		})
+	}
 	finishTrace := func() {
-		if spanRPC != nil {
-			spanRPC.Finish()
+		traceMu.Lock()
+		finishTraceLocked()
+		traceMu.Unlock()
+	}
+	finishTraceWithResp := func(resp *tikvrpc.Response, baseTime time.Time) {
+		traceMu.Lock()
+		if !traceFinished && spanRPC != nil && resp != nil && util.TraceExecDetailsEnabled(ctx) {
+			if si := buildSpanInfoFromResp(resp); si != nil {
+				si.addTo(spanRPC, baseTime)
+			}
 		}
-		if regionRPC != nil {
-			regionRPC.End()
-		}
+		finishTraceLocked()
+		traceMu.Unlock()
 	}
 	if c.closed.Load() {
 		finishTrace()
@@ -819,12 +857,20 @@ func (c *RPCClient) sendRequestAsyncLocal(
 		cb.Invoke(nil, err)
 		return true
 	}
+	reqCopy := *req
+	// A canceled caller may return and retry with the same *req while this
+	// worker or its gRPC fallback is still reading reqCopy, even without a
+	// deadline: always give the request a private copy.
+	ownLocalAsyncPayload(&reqCopy)
+	reqType := reqCopy.Type
+	storeID := reqCopy.Context.GetPeer().GetStoreId()
+	bypassRC := resourcecontrol.ShouldBypass(&reqCopy)
 	entry := &batchCommandsEntry{
 		ctx:           ctx,
 		req:           batchReq,
 		cb:            cb,
-		forwardedHost: req.ForwardedHost,
-		pri:           req.GetResourceControlContext().GetOverridePriority(),
+		forwardedHost: reqCopy.ForwardedHost,
+		pri:           reqCopy.GetResourceControlContext().GetOverridePriority(),
 		reqArriveAt:   time.Now(),
 	}
 	var (
@@ -833,73 +879,105 @@ func (c *RPCClient) sendRequestAsyncLocal(
 		fallbackPool    atomic.Pointer[connPool]
 		fallbackMetrics atomic.Pointer[storeMetrics]
 	)
-	entry.cb.Inject(func(resp *tikvrpc.Response, err error) (*tikvrpc.Response, error) {
+	stopCancelWatch := func() {
 		done.Store(true)
 		if s := stopFn.Load(); s != nil {
 			(*s)()
 		}
+	}
+	entry.cb.Inject(func(resp *tikvrpc.Response, err error) (*tikvrpc.Response, error) {
+		stopCancelWatch()
 		if sm := fallbackMetrics.Load(); sm != nil {
 			elapsed := time.Since(entry.reqArriveAt)
 			observeBatchRequestCompletion(entry, err)
-			sm.updateRPCMetrics(req, resp, elapsed)
+			sm.updateRPCMetrics(&reqCopy, resp, elapsed)
 		}
-		if resp != nil && !resourcecontrol.ShouldBypass(req) {
+		if resp != nil && !bypassRC {
 			collectRUV2FromExecDetails(ctx, resp.GetExecDetailsV2())
 		}
-		if spanRPC != nil {
-			if util.TraceExecDetailsEnabled(ctx) {
-				if si := buildSpanInfoFromResp(resp); si != nil {
-					si.addTo(spanRPC, entry.reqArriveAt)
-				}
-			}
-			spanRPC.Finish()
-		}
-		if regionRPC != nil {
-			regionRPC.End()
-		}
+		finishTraceWithResp(resp, entry.reqArriveAt)
 		if useCodec && err == nil {
-			resp, err = c.option.codec.DecodeResponse(req, resp)
+			resp, err = c.option.codec.DecodeResponse(&reqCopy, resp)
 		}
 		if pool := fallbackPool.Load(); pool != nil {
 			err = WrapErrConn(err, pool)
 		}
 		return resp, err
 	})
-	reqType := req.Type
-	storeID := req.Context.GetPeer().GetStoreId()
+	releaseHold := acquireAsyncTransportHold(ctx)
 	stop := context.AfterFunc(ctx, func() {
 		atomic.StoreInt32(&entry.canceled, 1)
+		finishTrace()
 		entry.error(ctx.Err())
 	})
 	stopFn.Store(&stop)
 	if done.Load() {
 		stop()
 	}
-	go func() {
-		resp, fallback, err := callLocal(entry.ctx, store, entry.req, reqType, 0)
-		if fallback {
+	task := localAsyncTask{
+		cancel: func(cancelErr error) {
+			defer releaseHold()
+			releaseEncodedBatchCmd(entry.req)
+			stopCancelWatch()
+			finishTrace()
+			if !entry.isCanceled() {
+				entry.error(cancelErr)
+			}
+		},
+		run: func() {
+			holdReleased := false
+			releaseOnce := func() {
+				if !holdReleased {
+					holdReleased = true
+					releaseHold()
+				}
+			}
+			defer releaseOnce()
 			if entry.isCanceled() {
 				releaseEncodedBatchCmd(entry.req)
+				stopCancelWatch()
+				finishTrace()
 				return
 			}
-			c.queueBatchEntry(addr, storeID, entry, &fallbackPool, &fallbackMetrics)
-			return
+			resp, fallback, err := callLocal(entry.ctx, store, entry.req, reqType, 0)
+			if fallback {
+				if entry.isCanceled() {
+					releaseEncodedBatchCmd(entry.req)
+					stopCancelWatch()
+					finishTrace()
+					return
+				}
+				c.queueBatchEntry(addr, storeID, entry, &fallbackPool, &fallbackMetrics)
+				return
+			}
+			stopCancelWatch()
+			releaseOnce()
+			if entry.isCanceled() {
+				finishTrace()
+				return
+			}
+			if err != nil {
+				entry.error(err)
+				return
+			}
+			rpcResp, decodeErr := tikvrpc.FromBatchCommandsResponse(resp)
+			if decodeErr != nil {
+				entry.error(decodeErr)
+				return
+			}
+			c.maybeLocalHealthFeedback(store, reqType, rpcResp)
+			invokeOrScheduleCallback(entry.cb, rpcResp, nil)
+		},
+	}
+	if submitErr := c.getLocalAsyncPool().submit(ctx, task); submitErr != nil {
+		releaseEncodedBatchCmd(entry.req)
+		stopCancelWatch()
+		finishTrace()
+		releaseHold()
+		if !entry.isCanceled() {
+			entry.error(submitErr)
 		}
-		if entry.isCanceled() {
-			return
-		}
-		if err != nil {
-			entry.error(err)
-			return
-		}
-		rpcResp, decodeErr := tikvrpc.FromBatchCommandsResponse(resp)
-		if decodeErr != nil {
-			entry.error(decodeErr)
-			return
-		}
-		c.maybeLocalHealthFeedback(store, reqType, rpcResp)
-		invokeOrScheduleCallback(entry.cb, rpcResp, nil)
-	}()
+	}
 	return true
 }
 
