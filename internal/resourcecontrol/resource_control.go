@@ -102,6 +102,130 @@ func InitDirectReadRequestInfo(info *RequestInfo, storeID, requestSize uint64, r
 	}
 }
 
+// ComputePrewriteMetrics computes the exact resource-control writeBytes and
+// protobuf requestSize for a PrewriteRequest so direct 1PC prewrite and
+// protobuf prewrite share a single accounting formula (including PrimaryLock,
+// all Mutations, and async-commit Secondaries).
+func ComputePrewriteMetrics(r *kvrpcpb.PrewriteRequest) (writeBytes int64, requestSize uint64) {
+	if r == nil {
+		return 0, 0
+	}
+	for _, m := range r.Mutations {
+		writeBytes += int64(len(m.Key)) + int64(len(m.Value))
+	}
+	writeBytes += int64(len(r.PrimaryLock))
+	for _, l := range r.Secondaries {
+		writeBytes += int64(len(l))
+	}
+	return writeBytes, uint64(r.Size())
+}
+
+// CloneRequestInfoWithWriteBytes returns a shallow copy of src with writeBytes
+// overridden for positive delta precharge settlement on split/mixed fallback batches.
+func CloneRequestInfoWithWriteBytes(src *RequestInfo, writeBytes int64) *RequestInfo {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	cp.writeBytes = writeBytes
+	return &cp
+}
+
+// CloneRequestInfoWithCrossAZDelta returns a shallow copy of src with
+// writeBytes, requestSize, and accessType overridden for cross-AZ traffic or
+// store-penalty synchronization without double-charging write bytes.
+func CloneRequestInfoWithCrossAZDelta(
+	src *RequestInfo,
+	writeBytes int64,
+	requestSize uint64,
+	accessType controller.AccessLocationType,
+) *RequestInfo {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	cp.writeBytes = writeBytes
+	cp.requestSize = requestSize
+	cp.accessType = accessType
+	return &cp
+}
+
+// CloneRequestInfoWithReplicaAndCrossAZDelta returns a shallow copy of src with
+// writeBytes, replicaNumber, requestSize, and accessType overridden for
+// cumulative multi-RPC fallback reconciliation across placement changes.
+func CloneRequestInfoWithReplicaAndCrossAZDelta(
+	src *RequestInfo,
+	writeBytes, replicaNumber int64,
+	requestSize uint64,
+	accessType controller.AccessLocationType,
+) *RequestInfo {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	cp.writeBytes = writeBytes
+	cp.replicaNumber = replicaNumber
+	cp.requestSize = requestSize
+	cp.accessType = accessType
+	return &cp
+}
+
+// CloneRequestInfoForCrossAZResponse returns a shallow copy of src marked as
+// AccessCrossZone so OnResponseWait settles unpaid pre-request cross-AZ traffic
+// bytes through ResponseInfo.ResponseSize() without double-counting them in
+// PD's per-store penalty counter (which adds BeforeKVRequest(respReqInfo) to
+// AfterKVRequest(respReqInfo, respInfo)).
+func CloneRequestInfoForCrossAZResponse(src *RequestInfo, extraCrossAZBytes uint64) *RequestInfo {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if src.accessType == controller.AccessCrossZone && src.requestSize > extraCrossAZBytes {
+		cp.requestSize = src.requestSize - extraCrossAZBytes
+	} else {
+		cp.requestSize = 0
+	}
+	cp.accessType = controller.AccessCrossZone
+	return &cp
+}
+
+// MakeCrossAZRequestOnlySettlement constructs a zero-RU, cross-AZ-traffic-only
+// (RequestInfo, ResponseInfo) pair so unpaid pre-request cross-AZ bytes from a
+// skipped OnRequestWait are settled via OnResponseWait even when transport
+// returns a nil response after receiving the request.
+func MakeCrossAZRequestOnlySettlement(src *RequestInfo, extraBytes uint64) (*RequestInfo, *ResponseInfo) {
+	if src == nil {
+		return nil, nil
+	}
+	cp := *src
+	cp.requestSize = 0
+	cp.predictedReadBytes = 0
+	cp.isCop = false
+	if cp.IsWrite() {
+		cp.writeBytes = 0
+		cp.replicaNumber = 1
+	}
+	cp.accessType = controller.AccessCrossZone
+	return &cp, &ResponseInfo{respSize: extraBytes}
+}
+
+// WithExtraCrossAZResponseSize returns a copy of src whose ResponseSize()
+// carries extraBytes of unpaid pre-request cross-AZ traffic (plus src's own
+// cross-zone response size when keepBaseRespSize is true), without mutating
+// src or the package-global emptyResponseInfo singleton.
+func WithExtraCrossAZResponseSize(src *ResponseInfo, extraBytes uint64, keepBaseRespSize bool) *ResponseInfo {
+	var cp ResponseInfo
+	if src != nil {
+		cp = *src
+	}
+	if keepBaseRespSize {
+		cp.respSize += extraBytes
+	} else {
+		cp.respSize = extraBytes
+	}
+	return &cp
+}
+
 // InitDirectWriteRequestInfo populates info for a direct local 1PC Prewrite.
 func InitDirectWriteRequestInfo(info *RequestInfo, storeID uint64, writeBytes, replicaNumber int64, requestSize uint64, requestSource string, accessLocation kv.AccessLocationType) {
 	*info = RequestInfo{
@@ -168,27 +292,29 @@ func MakeRequestInfo(req *tikvrpc.Request) *RequestInfo {
 		}
 	}
 
-	var writeBytes int64
+	var (
+		writeBytes int64
+		reqSize    uint64
+		hasReqSize bool
+	)
 	switch r := req.Req.(type) {
 	case *kvrpcpb.PrewriteRequest:
-		for _, m := range r.Mutations {
-			writeBytes += int64(len(m.Key)) + int64(len(m.Value))
-		}
-		writeBytes += int64(len(r.PrimaryLock))
-		for _, l := range r.Secondaries {
-			writeBytes += int64(len(l))
-		}
+		writeBytes, reqSize = ComputePrewriteMetrics(r)
+		hasReqSize = true
 	case *kvrpcpb.CommitRequest:
 		for _, k := range r.Keys {
 			writeBytes += int64(len(k))
 		}
+	}
+	if !hasReqSize {
+		reqSize = uint64(req.GetSize())
 	}
 	return &RequestInfo{
 		writeBytes:    writeBytes,
 		storeID:       storeID,
 		replicaNumber: req.ReplicaNumber,
 		bypass:        bypass,
-		requestSize:   uint64(req.GetSize()),
+		requestSize:   reqSize,
 		accessType:    toPDAccessLocationType(req.AccessLocation),
 	}
 }

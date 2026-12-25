@@ -239,6 +239,21 @@ type LocalDirectPrewriteReq struct {
 	ExpectedPrevCommitTS   uint64
 	AssertionLevel         int32
 	SkipConstraintCheck    bool
+	// BeforeSubmit, when non-nil, may be invoked by LocalDirectPrewriteStore
+	// once pre-submit admission checks pass and right before submitting the 1PC
+	// proposal, running RC precharge and populating penalty/priority fields.
+	BeforeSubmit           func() error
+}
+
+// RunBeforeSubmit executes BeforeSubmit if set. Defining this as a method
+// allows embedded LocalStore implementations across module boundaries to
+// invoke pre-submit resource-control admission via an interface check before
+// reading OverridePriority / Penalty* and submitting to local Raft.
+func (r *LocalDirectPrewriteReq) RunBeforeSubmit() error {
+	if r == nil || r.BeforeSubmit == nil {
+		return nil
+	}
+	return r.BeforeSubmit()
 }
 
 // LocalDirectPrewriteResp is a flat, stack-allocatable response for direct

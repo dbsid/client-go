@@ -51,13 +51,15 @@ type penaltyRecordingInterceptor struct {
 	recordingInterceptor
 	penalty      *rmpb.Consumption
 	priority     uint32
+	lastReqInfo  resourceControlClient.RequestInfo
 	lastRespInfo resourceControlClient.ResponseInfo
 }
 
 func (p *penaltyRecordingInterceptor) OnRequestWait(
-	context.Context, string, resourceControlClient.RequestInfo,
+	_ context.Context, _ string, reqInfo resourceControlClient.RequestInfo,
 ) (*rmpb.Consumption, *rmpb.Consumption, time.Duration, uint32, error) {
 	p.waitCalls++
+	p.lastReqInfo = reqInfo
 	return recordingRequestConsumption, p.penalty, 0, p.priority, nil
 }
 
@@ -210,41 +212,47 @@ func TestSkipOnceRequestWaitRCMultiKeySplit(t *testing.T) {
 
 	ic := NewInterceptedClient(&captureReqClient{})
 	// Simulate a 3-key direct 1PC Prewrite fallback across a concurrent region split
-	// into a 1-key shard and a 2-key shard: neither shard should re-run OnRequestWait,
-	// while a subsequent retry must run OnRequestWait normally.
+	// into a 1-key shard and a 2-key shard: shard 1 consumes the precharged base RPC
+	// without re-running OnRequestWait, shard 2 runs OnRequestWait with 0 write bytes
+	// so PD charges the second physical RPC's base WRU without double-charging write
+	// bytes, and a subsequent retry charges full write bytes normally.
+	prechargedPenalty := rec.penalty
+	rec.penalty = nil
 	ctx := WithSkipOnceRequestWaitRC(context.Background(), LocalDirectFallbackRC{
 		Active:         true,
-		Penalty:        rec.penalty,
+		Penalty:        prechargedPenalty,
 		Priority:       uint64(rec.priority),
 		PreChargedKeys: 3,
 	})
-	mkPrewrite := func(n int) *tikvrpc.Request {
-		muts := make([]*kvrpcpb.Mutation, n)
-		for i := range muts {
-			muts[i] = &kvrpcpb.Mutation{Key: []byte{byte(i)}}
+	mkPrewrite := func(startKey, endKey int) *tikvrpc.Request {
+		muts := make([]*kvrpcpb.Mutation, 0, endKey-startKey)
+		for i := startKey; i < endKey; i++ {
+			muts = append(muts, &kvrpcpb.Mutation{Key: []byte{byte(i)}})
 		}
-		req := tikvrpc.NewRequest(tikvrpc.CmdPrewrite, &kvrpcpb.PrewriteRequest{Mutations: muts})
+		req := tikvrpc.NewRequest(tikvrpc.CmdPrewrite, &kvrpcpb.PrewriteRequest{StartVersion: 77, Mutations: muts})
 		req.ResourceControlContext = &kvrpcpb.ResourceControlContext{ResourceGroupName: "default"}
 		return req
 	}
 
-	req1 := mkPrewrite(1)
+	req1 := mkPrewrite(0, 1)
 	_, err := ic.SendRequest(ctx, "127.0.0.1:20160", req1, time.Second)
 	require.NoError(t, err)
 	require.Equal(t, 0, rec.waitCalls)
 	require.EqualValues(t, 11, req1.GetResourceControlContext().OverridePriority)
-	require.Equal(t, rec.penalty, req1.GetResourceControlContext().Penalty)
+	require.Equal(t, prechargedPenalty, req1.GetResourceControlContext().Penalty)
 
-	req2 := mkPrewrite(2)
+	req2 := mkPrewrite(1, 3)
 	_, err = ic.SendRequest(ctx, "127.0.0.1:20160", req2, time.Second)
 	require.NoError(t, err)
-	require.Equal(t, 0, rec.waitCalls)
+	require.Equal(t, 1, rec.waitCalls)
+	require.Equal(t, uint64(0), rec.lastReqInfo.WriteBytes())
 	require.EqualValues(t, 11, req2.GetResourceControlContext().OverridePriority)
 	require.Nil(t, req2.GetResourceControlContext().Penalty)
 
-	// Budget exhausted (3 - 1 - 2 = 0): subsequent retry must call OnRequestWait.
-	reqRetry := mkPrewrite(1)
+	// Retry of already-seen shard [0, 1) must call OnRequestWait with full write bytes.
+	reqRetry := mkPrewrite(0, 1)
 	_, err = ic.SendRequest(ctx, "127.0.0.1:20160", reqRetry, time.Second)
 	require.NoError(t, err)
-	require.Equal(t, 1, rec.waitCalls)
+	require.Equal(t, 2, rec.waitCalls)
+	require.Equal(t, uint64(1), rec.lastReqInfo.WriteBytes())
 }

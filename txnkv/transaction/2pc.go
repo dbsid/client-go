@@ -59,6 +59,7 @@ import (
 	"github.com/tikv/client-go/v2/internal/latch"
 	"github.com/tikv/client-go/v2/internal/locate"
 	"github.com/tikv/client-go/v2/internal/logutil"
+	"github.com/tikv/client-go/v2/internal/resourcecontrol"
 	"github.com/tikv/client-go/v2/internal/unionstore"
 	"github.com/tikv/client-go/v2/kv"
 	"github.com/tikv/client-go/v2/metrics"
@@ -1908,13 +1909,16 @@ func (c *twoPhaseCommitter) execute(ctx context.Context) (err error) {
 	if handled, fallbackRC, directErr := c.tryLocalOnePCPrewriteDirect(ctx, bo); handled {
 		err = directErr
 	} else if c.txn.expectedPrevCommitTS != 0 {
+		fallbackRC.ReleaseUnused()
 		// Never fall back to protobuf prewriteMutations which cannot enforce expectedPrevCommitTS.
 		err = tikverr.NewErrWriteConflictWithArgs(
 			c.startTS, 0, 0, c.txn.expectedPrevCommitKey, kvrpcpb.WriteConflict_Optimistic,
 		)
 	} else {
 		if fallbackRC.Active {
-			bo.SetCtx(client.WithSkipOnceRequestWaitRC(bo.GetCtx(), fallbackRC))
+			fbCtx := client.WithSkipOnceRequestWaitRC(bo.GetCtx(), fallbackRC)
+			defer client.CloseSkipOnceRequestWaitRC(fbCtx)
+			bo.SetCtx(fbCtx)
 		}
 		err = c.prewriteMutations(bo, c.mutations)
 	}
@@ -2124,9 +2128,14 @@ func (c *twoPhaseCommitter) commitTxn(ctx context.Context, commitDetail *util.Co
 }
 
 type localDirectPrewriteScratch struct {
-	req     client.LocalDirectPrewriteReq
-	resp    client.LocalDirectPrewriteResp
-	rcState client.LocalDirectGetRCState
+	req           client.LocalDirectPrewriteReq
+	resp          client.LocalDirectPrewriteResp
+	rcState       client.LocalDirectGetRCState
+	pbReq         kvrpcpb.PrewriteRequest
+	pbMuts        [4]kvrpcpb.Mutation
+	pbMutPtrs     [4]*kvrpcpb.Mutation
+	pbPessActions [4]kvrpcpb.PrewriteRequest_PessimisticAction
+	pbSecondaries [4][]byte
 }
 
 var localDirectPrewriteScratchPool = sync.Pool{
@@ -2139,6 +2148,11 @@ func releaseLocalDirectPrewriteScratch(sc *localDirectPrewriteScratch) {
 	sc.req = client.LocalDirectPrewriteReq{}
 	sc.resp = client.LocalDirectPrewriteResp{}
 	sc.rcState = client.LocalDirectGetRCState{}
+	sc.pbReq = kvrpcpb.PrewriteRequest{}
+	sc.pbMuts = [4]kvrpcpb.Mutation{}
+	sc.pbMutPtrs = [4]*kvrpcpb.Mutation{}
+	sc.pbPessActions = [4]kvrpcpb.PrewriteRequest_PessimisticAction{}
+	sc.pbSecondaries = [4][]byte{}
 	localDirectPrewriteScratchPool.Put(sc)
 }
 
@@ -2273,22 +2287,86 @@ func (c *twoPhaseCommitter) tryLocalOnePCPrewriteDirect(ctx context.Context, bo 
 	req.ExpectedPrevCommitTS = c.txn.expectedPrevCommitTS
 	req.AssertionLevel = int32(c.txn.assertionLevel)
 
-	rcState := &sc.rcState
-	if err := client.BeginLocalDirectPrewriteRC(bo.GetCtx(), req, writeBytes, replicaNumber, reqSize, accessLocation, rcState); err != nil {
-		return true, client.LocalDirectFallbackRC{}, err
+	if len(req.ResourceGroupName) > 0 {
+		useAsync := c.isAsyncCommit()
+		secLen := 0
+		for i := 0; i < n; i++ {
+			m := &req.Mutations[i]
+			sc.pbMuts[i] = kvrpcpb.Mutation{
+				Op:        kvrpcpb.Op(m.Op),
+				Key:       m.Key,
+				Value:     m.Value,
+				Assertion: kvrpcpb.Assertion(m.Assertion),
+			}
+			sc.pbMutPtrs[i] = &sc.pbMuts[i]
+			sc.pbPessActions[i] = kvrpcpb.PrewriteRequest_SKIP_PESSIMISTIC_CHECK
+			if useAsync && !bytes.Equal(m.Key, primary) && kvrpcpb.Op(m.Op) != kvrpcpb.Op_CheckNotExists {
+				sc.pbSecondaries[secLen] = m.Key
+				secLen++
+			}
+		}
+		sc.pbReq = kvrpcpb.PrewriteRequest{
+			Mutations:          sc.pbMutPtrs[:n],
+			PrimaryLock:        primary,
+			StartVersion:       c.startTS,
+			LockTtl:            c.lockTTL,
+			PessimisticActions: sc.pbPessActions[:n],
+			TxnSize:            uint64(n),
+			MinCommitTs:        minCommitTS,
+			MaxCommitTs:        c.maxCommitTS,
+			AssertionLevel:     c.txn.assertionLevel,
+			UseAsyncCommit:     useAsync,
+			TryOnePc:           true,
+		}
+		if useAsync && secLen > 0 {
+			sc.pbReq.Secondaries = sc.pbSecondaries[:secLen]
+		}
+		writeBytes, reqSize = resourcecontrol.ComputePrewriteMetrics(&sc.pbReq)
 	}
+	rcState := &sc.rcState
+	var (
+		prewriteRCDone bool
+		prewriteRCErr  error
+	)
+	ensurePrewriteRC := func() error {
+		if prewriteRCDone {
+			return prewriteRCErr
+		}
+		prewriteRCDone = true
+		prewriteRCErr = client.BeginLocalDirectPrewriteRC(bo.GetCtx(), req, writeBytes, replicaNumber, reqSize, accessLocation, rcState)
+		if prewriteRCErr == nil {
+			if ctxErr := bo.GetCtx().Err(); ctxErr != nil {
+				client.AbortLocalDirectPrewriteRC(rcState)
+				prewriteRCErr = errors.WithStack(ctxErr)
+			}
+		}
+		return prewriteRCErr
+	}
+	req.BeforeSubmit = ensurePrewriteRC
 	if err := bo.GetCtx().Err(); err != nil {
 		return true, client.LocalDirectFallbackRC{}, errors.WithStack(err)
 	}
-	// Re-check after blocking RC wait in case RPCClient.Close() ran concurrently.
 	if client.ResolveDirectLocalStore(c.store.GetTiKVClient()) == nil {
-		return false, rcState.FallbackRC(), nil
+		return false, client.LocalDirectFallbackRC{}, nil
+	}
+	if !client.CanUseLocalDirectPrewriteRC(bo.GetCtx(), req.ResourceGroupName, req.RequestSource) {
+		return false, client.LocalDirectFallbackRC{}, nil
 	}
 
 	reqBegin := time.Now()
 	resp := &sc.resp
 	handled, err := directStore.CallPrewriteDirectSync(bo.GetCtx(), req, resp)
 	if !handled {
+		if prewriteRCErr != nil && err != nil && errors.Is(err, prewriteRCErr) {
+			client.AbortLocalDirectPrewriteRC(rcState)
+			client.RecordLocalDirectCmdErr(tikvrpc.CmdPrewrite)
+			return true, client.LocalDirectFallbackRC{}, prewriteRCErr
+		}
+		if preErr, ok := client.UnwrapLocalPreSubmitError(err); ok {
+			client.AbortLocalDirectPrewriteRC(rcState)
+			client.RecordLocalDirectCmdErr(tikvrpc.CmdPrewrite)
+			return true, client.LocalDirectFallbackRC{}, preErr
+		}
 		return false, rcState.FallbackRC(), nil
 	}
 	if err != nil {
@@ -2296,11 +2374,21 @@ func (c *twoPhaseCommitter) tryLocalOnePCPrewriteDirect(ctx context.Context, bo 
 			client.RecordLocalDirectCmdFallback(tikvrpc.CmdPrewrite)
 			return false, rcState.FallbackRC(), nil
 		}
+		if prewriteRCErr != nil && errors.Is(err, prewriteRCErr) {
+			client.AbortLocalDirectPrewriteRC(rcState)
+			client.RecordLocalDirectCmdErr(tikvrpc.CmdPrewrite)
+			return true, client.LocalDirectFallbackRC{}, prewriteRCErr
+		}
 		if preErr, ok := client.UnwrapLocalPreSubmitError(err); ok {
+			client.AbortLocalDirectPrewriteRC(rcState)
 			client.RecordLocalDirectCmdErr(tikvrpc.CmdPrewrite)
 			return true, client.LocalDirectFallbackRC{}, preErr
 		}
 		client.RecordLocalDirectCmdErr(tikvrpc.CmdPrewrite)
+		if !rcState.Active() {
+			_ = ensurePrewriteRC()
+		}
+		client.CommitLocalDirectPrewriteEscrow(rcState)
 		// Once submitted to local Raft, any error (including caller context
 		// cancel/timeout) leaves the 1PC outcome undetermined.
 		if atomic.LoadUint32(&c.prewriteCancelled) == 0 {
@@ -2312,6 +2400,10 @@ func (c *twoPhaseCommitter) tryLocalOnePCPrewriteDirect(ctx context.Context, bo 
 		return false, rcState.FallbackRC(), nil
 	}
 
+	if err := ensurePrewriteRC(); err != nil {
+		client.RecordLocalDirectCmdErr(tikvrpc.CmdPrewrite)
+		return true, client.LocalDirectFallbackRC{}, err
+	}
 	reqDuration := time.Since(reqBegin)
 	client.RecordLocalDirectCmdOK(tikvrpc.CmdPrewrite, reqDuration)
 	if stmtExec := bo.GetCtx().Value(util.ExecDetailsKey); stmtExec != nil {
