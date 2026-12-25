@@ -918,7 +918,7 @@ func TestAuditDirectPrewriteOutcomeLifecycle(t *testing.T) {
 		}
 	}()
 	tikv.EnableResourceControl()
-	for _, mode := range []string{"success", "postErr", "postCancel", "preCancel", "preDeadline", "miss", "expandShort"} {
+	for _, mode := range []string{"success", "invalid", "postErr", "postCancel", "preCancel", "preDeadline", "miss", "expandShort"} {
 		p := [2]int{1, 1}
 		limit := uint64(3)
 		if mode == "expandShort" {
@@ -970,6 +970,8 @@ func TestAuditDirectPrewriteOutcomeLifecycle(t *testing.T) {
 				switch mode {
 				case "success":
 					resp.OnePcCommitTS = req.MinCommitTS
+					return true, nil
+				case "invalid":
 					return true, nil
 				case "postErr":
 					return true, errors.New("post-submit")
