@@ -364,21 +364,87 @@ func (c *RPCClient) sendRequest(ctx context.Context, addr string, req *tikvrpc.R
 	if c.closed.Load() {
 		return nil, errors.New("rpcClient is closed")
 	}
-	if timeout <= 0 && c.localStoreFor(addr, req) != nil {
+	isLocal := c.localStoreFor(addr, req) != nil
+	if timeout <= 0 && isLocal {
 		getLocalCmdMetric(req.Type).err.Inc()
 		return nil, errors.WithStack(context.DeadlineExceeded)
 	}
-	fastResp, fastStatus, fastErr := c.sendRequestLocalFast(ctx, spanRPC, addr, req, timeout, true, false)
-	if fastStatus == localFastHandled {
-		return fastResp, fastErr
+
+	streaming := isStreamingRequest(req.Type)
+	parentCtx := ctx
+	attemptCtx := ctx
+	var (
+		attemptDeadline     time.Time
+		hasDeadline         bool
+		parentDeadlineTight bool
+	)
+	if !streaming {
+		onceDeadline, hasOnceDeadline := consumeOnceAttemptDeadline(parentCtx)
+		if timeout > 0 {
+			attemptDeadline, hasDeadline = computeAttemptDeadline(parentCtx, timeout, true)
+			if hasOnceDeadline && onceDeadline.Before(attemptDeadline) {
+				attemptDeadline = onceDeadline
+			}
+			if ctxDeadline, ok := parentCtx.Deadline(); !ok || attemptDeadline.Before(ctxDeadline) {
+				var cancelAttempt context.CancelFunc
+				attemptCtx, cancelAttempt = context.WithDeadline(parentCtx, attemptDeadline)
+				defer cancelAttempt()
+			} else {
+				parentDeadlineTight = true
+			}
+			if hasOnceDeadline && attemptDeadline.Equal(onceDeadline) {
+				parentDeadlineTight = true
+			}
+		} else {
+			attemptDeadline, hasDeadline = computeAttemptDeadline(parentCtx, 0, false)
+			parentDeadlineTight = hasDeadline
+			if hasOnceDeadline && (!hasDeadline || onceDeadline.Before(attemptDeadline)) {
+				attemptDeadline = onceDeadline
+				hasDeadline = true
+				parentDeadlineTight = true
+				var cancelAttempt context.CancelFunc
+				attemptCtx, cancelAttempt = context.WithDeadline(parentCtx, attemptDeadline)
+				defer cancelAttempt()
+			}
+		}
 	}
 
-	tikvrpc.AttachContext(req, req.Context)
+	if isLocal {
+		fastTimeout := timeout
+		if hasDeadline {
+			rem1, budgetErr := remainingAttemptBudget(parentCtx, attemptDeadline, true)
+			if budgetErr != nil {
+				getLocalCmdMetric(req.Type).err.Inc()
+				return nil, budgetErr
+			}
+			fastTimeout = rem1
+		}
+		fastResp, fastStatus, fastErr := c.sendRequestLocalFast(attemptCtx, spanRPC, addr, req, fastTimeout, true, false)
+		if fastStatus == localFastHandled {
+			return fastResp, fastErr
+		}
 
-	// tidb-one: the in-process store is served without the gRPC pool.
-	if fastStatus != localFastFallbackGRPC {
-		if resp, ok, err := c.sendRequestLocal(ctx, spanRPC, addr, req, timeout); ok {
-			return resp, err
+		// tidb-one: the in-process store is served without the gRPC pool.
+		if fastStatus != localFastFallbackGRPC {
+			rem2, budgetErr := remainingAttemptBudget(parentCtx, attemptDeadline, hasDeadline)
+			if budgetErr != nil {
+				getLocalCmdMetric(req.Type).err.Inc()
+				return nil, budgetErr
+			}
+			attachContextWithBudget(req, rem2, hasDeadline)
+			localTimeout := timeout
+			if hasDeadline {
+				localTimeout = rem2
+			}
+			if resp, ok, err := c.sendRequestLocal(attemptCtx, spanRPC, addr, req, localTimeout); ok {
+				return resp, err
+			}
+		}
+	}
+
+	if !streaming {
+		if _, budgetErr := remainingAttemptBudget(parentCtx, attemptDeadline, hasDeadline); budgetErr != nil {
+			return nil, budgetErr
 		}
 	}
 
@@ -388,6 +454,23 @@ func (c *RPCClient) sendRequest(ctx context.Context, addr string, req *tikvrpc.R
 	connPool, err := c.getConnPool(addr, enableBatch)
 	if err != nil {
 		return nil, err
+	}
+
+	reportedBatchTimeout := timeout
+	if !streaming {
+		rem3, budgetErr := remainingAttemptBudget(parentCtx, attemptDeadline, hasDeadline)
+		if budgetErr != nil {
+			return nil, budgetErr
+		}
+		attachContextWithBudget(req, rem3, hasDeadline)
+		if hasDeadline {
+			if isLocal || parentDeadlineTight {
+				reportedBatchTimeout = rem3
+			}
+			timeout = rem3
+		}
+	} else {
+		tikvrpc.AttachContext(req, req.Context)
 	}
 
 	wrapErrConn := func(resp *tikvrpc.Response, err error) (*tikvrpc.Response, error) {
@@ -421,8 +504,8 @@ func (c *RPCClient) sendRequest(ctx context.Context, addr string, req *tikvrpc.R
 	pri := req.GetResourceControlContext().GetOverridePriority()
 	if config.GetGlobalConfig().TiKVClient.MaxBatchSize > 0 && enableBatch {
 		if batchReq := req.ToBatchCommandsRequest(); batchReq != nil {
-			defer trace.StartRegion(ctx, req.Type.String()).End()
-			return wrapErrConn(sendBatchRequest(ctx, addr, req.ForwardedHost, connPool.batchConn, storeMetrics.batchReqStage, batchReq, timeout, pri))
+			defer trace.StartRegion(parentCtx, req.Type.String()).End()
+			return wrapErrConn(sendBatchRequestWithDeadline(parentCtx, addr, req.ForwardedHost, connPool.batchConn, storeMetrics.batchReqStage, batchReq, reportedBatchTimeout, pri, attemptDeadline, hasDeadline))
 		}
 	}
 
@@ -434,16 +517,17 @@ func (c *RPCClient) sendRequest(ctx context.Context, addr string, req *tikvrpc.R
 
 	if req.IsDebugReq() {
 		client := debugpb.NewDebugClient(clientConn)
-		ctx1, cancel := context.WithTimeout(ctx, timeout)
+		ctx1, cancel := context.WithTimeout(attemptCtx, timeout)
 		defer cancel()
 		return wrapErrConn(tikvrpc.CallDebugRPC(ctx1, client, req))
 	}
 
 	client := tikvpb.NewTikvClient(clientConn)
+	callCtx := attemptCtx
 
 	// Set metadata for request forwarding. Needn't forward DebugReq.
 	if req.ForwardedHost != "" {
-		ctx = metadata.AppendToOutgoingContext(ctx, forwardMetadataKey, req.ForwardedHost)
+		callCtx = metadata.AppendToOutgoingContext(callCtx, forwardMetadataKey, req.ForwardedHost)
 	}
 
 	// Set metadata for keyspace id so TiKV can identify the tenant before
@@ -452,22 +536,22 @@ func (c *RPCClient) sendRequest(ctx context.Context, addr string, req *tikvrpc.R
 	// by the previous serverless architecture, which no longer occurs on next
 	// gen clusters. Needn't forward DebugReq.
 	if codec := c.option.codec; codec != nil && codec.GetKeyspaceID() != apicodec.NullspaceID {
-		ctx = metadata.AppendToOutgoingContext(
-			ctx, keyspaceIdMetadataKey,
+		callCtx = metadata.AppendToOutgoingContext(
+			callCtx, keyspaceIdMetadataKey,
 			strconv.FormatUint(uint64(codec.GetKeyspaceID()), 10),
 		)
 	}
 
 	switch req.Type {
 	case tikvrpc.CmdBatchCop:
-		return wrapErrConn(c.getBatchCopStreamResponse(ctx, client, req, timeout, connPool))
+		return wrapErrConn(c.getBatchCopStreamResponse(callCtx, client, req, timeout, connPool))
 	case tikvrpc.CmdCopStream:
-		return wrapErrConn(c.getCopStreamResponse(ctx, client, req, timeout, connPool))
+		return wrapErrConn(c.getCopStreamResponse(callCtx, client, req, timeout, connPool))
 	case tikvrpc.CmdMPPConn:
-		return wrapErrConn(c.getMPPStreamResponse(ctx, client, req, timeout, connPool))
+		return wrapErrConn(c.getMPPStreamResponse(callCtx, client, req, timeout, connPool))
 	}
 	// Or else it's a unary call.
-	ctx1, cancel := context.WithTimeout(ctx, timeout)
+	ctx1, cancel := context.WithTimeout(callCtx, timeout)
 	defer cancel()
 	return wrapErrConn(tikvrpc.CallRPC(ctx1, client, req))
 }

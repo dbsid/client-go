@@ -486,8 +486,8 @@ func (s *RegionRequestSender) SendReqAsync(
 		return
 	}
 
-	if req.MaxExecutionDurationMs == 0 {
-		req.MaxExecutionDurationMs = uint64(timeout.Milliseconds())
+	if req.MaxExecutionDurationMs == 0 && timeout > 0 {
+		req.MaxExecutionDurationMs = positiveDurationCeilingMs(timeout)
 	}
 
 	s.reset()
@@ -518,12 +518,12 @@ func (s *RegionRequestSender) SendReqAsync(
 
 		// slow log
 		if len(state.vars.msg) > 0 || err != nil {
-			if cost := time.Since(startTime); cost > slowLogSendReqTime || cost > timeout || bo.GetTotalSleep() > 1000 {
+			if cost := time.Since(startTime); cost > slowLogSendReqTime || (timeout >= 0 && cost > timeout) || bo.GetTotalSleep() > 1000 {
 				msg := state.vars.msg
 				if len(msg) == 0 {
 					msg = fmt.Sprintf("send request failed: %v", err)
 				}
-				s.logSendReqError(bo, msg, regionID, retryTimes, req, cost, bo.GetTotalSleep()-startBackOff, timeout)
+				s.logSendReqError(bo, msg, regionID, retryTimes, req, cost, bo.GetTotalSleep()-startBackOff, max(timeout, 0))
 			}
 		}
 
@@ -685,6 +685,17 @@ func (s *RegionRequestSender) SendReqAsync(
 	} else {
 		sendFirstAttempt()
 	}
+}
+
+func positiveDurationCeilingMs(d time.Duration) uint64 {
+	if d <= 0 {
+		return 0
+	}
+	ms := uint64((d + time.Millisecond - 1) / time.Millisecond)
+	if ms == 0 {
+		return 1
+	}
+	return ms
 }
 
 type transportCompletionCallback struct {
@@ -1299,7 +1310,11 @@ func (s *sendReqState) send() (canceled bool) {
 
 		s.vars.blamedAtSend = storeBlamesRequestGroup(rpcCtx.Store, req)
 		start := time.Now()
-		s.vars.resp, s.vars.err = s.client.SendRequest(ctx, sendToAddr, req, s.args.timeout)
+		if s.args.timeout < 0 {
+			s.vars.err = errors.WithStack(context.DeadlineExceeded)
+		} else {
+			s.vars.resp, s.vars.err = s.client.SendRequest(ctx, sendToAddr, req, s.args.timeout)
+		}
 		rpcDuration := time.Since(start)
 
 		// Emit kv.request.result trace event after receiving response
@@ -1661,8 +1676,8 @@ func (s *RegionRequestSender) SendReqCtx(
 
 	// If the MaxExecutionDurationMs is not set yet, we set it to be the RPC timeout duration
 	// so TiKV can give up the requests whose response TiDB cannot receive due to timeout.
-	if req.MaxExecutionDurationMs == 0 {
-		req.MaxExecutionDurationMs = uint64(timeout.Milliseconds())
+	if req.MaxExecutionDurationMs == 0 && timeout > 0 {
+		req.MaxExecutionDurationMs = positiveDurationCeilingMs(timeout)
 	}
 
 	state := &sendReqState{
@@ -1714,12 +1729,12 @@ func (s *RegionRequestSender) SendReqCtx(
 	}
 
 	if len(state.vars.msg) > 0 || err != nil {
-		if cost := time.Since(startTime); cost > slowLogSendReqTime || cost > timeout || bo.GetTotalSleep() > 1000 {
+		if cost := time.Since(startTime); cost > slowLogSendReqTime || (timeout >= 0 && cost > timeout) || bo.GetTotalSleep() > 1000 {
 			msg := state.vars.msg
 			if len(msg) == 0 {
 				msg = fmt.Sprintf("send request failed: %v", err)
 			}
-			s.logSendReqError(bo, msg, regionID, retryTimes, req, cost, bo.GetTotalSleep()-startBackOff, timeout)
+			s.logSendReqError(bo, msg, regionID, retryTimes, req, cost, bo.GetTotalSleep()-startBackOff, max(timeout, 0))
 		}
 	}
 

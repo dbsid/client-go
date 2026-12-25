@@ -117,16 +117,16 @@ type kvstore interface {
 // based on the keys count for BatchPointGet and PointGet
 type ReplicaReadAdjuster func(int) (locate.StoreSelectorOption, kv.ReplicaReadType)
 
-// timeoutMillis converts a positive duration to milliseconds, rounding
-// positive sub-millisecond timeouts up to 1ms so they do not truncate to 0
+// timeoutMillis converts a positive duration to ceiling milliseconds so
+// positive durations never round down or truncate sub-millisecond budgets to 0
 // ("no timeout") on the wire.
 func timeoutMillis(d time.Duration) uint64 {
 	if d <= 0 {
 		return 0
 	}
-	ms := uint64(d.Milliseconds())
-	if ms == 0 {
-		return 1
+	ms := uint64(d / time.Millisecond)
+	if d%time.Millisecond != 0 {
+		ms++
 	}
 	return ms
 }
@@ -177,7 +177,7 @@ type KVSnapshot struct {
 		// resourceGroupName is used to bind the request to specified resource group.
 		resourceGroupName string
 	}
-	sampleStep          uint32
+	sampleStep uint32
 	*util.RequestSource
 	inlineRequestSource util.RequestSource
 	isPipelined         bool
@@ -788,6 +788,7 @@ func (s *KVSnapshot) getWithBuf(ctx context.Context, k []byte, dst []byte, optio
 		opt.Apply(options)
 	}
 
+	start := time.Now()
 	defer func(start time.Time) {
 		if s.IsInternal() {
 			metrics.TxnCmdHistogramWithGetInternal.Observe(time.Since(start).Seconds())
@@ -801,7 +802,7 @@ func (s *KVSnapshot) getWithBuf(ctx context.Context, k []byte, dst []byte, optio
 				hex.EncodeToString(k), hex.EncodeToString(entry.Value),
 			))
 		}
-	}(time.Now())
+	}(start)
 
 	s.mu.RLock()
 	returnCommitTS := opt.ReturnCommitTS()
@@ -830,7 +831,7 @@ func (s *KVSnapshot) getWithBuf(ctx context.Context, k []byte, dst []byte, optio
 	// Fast zero-protobuf direct local path for cached local leader regions:
 	// bypasses valueCtx, Backoffer, ClientHelper, RegionRequestSender,
 	// sendReqState, networkCollector, and GetRequest/GetResponse allocations.
-	directEntry, handled, fallbackRC, directErr := s.tryLocalGetDirectLocked(ctx, k, opt, dst)
+	directEntry, handled, directAttempted, directStart, fallbackRC, directErr := s.tryLocalGetDirectLocked(ctx, k, opt, dst)
 	if handled {
 		if directErr != nil {
 			return kv.ValueEntry{}, directErr
@@ -848,6 +849,14 @@ func (s *KVSnapshot) getWithBuf(ctx context.Context, k []byte, dst []byte, optio
 			return kv.ValueEntry{}, err
 		}
 		return directEntry, nil
+	}
+	var firstReadDeadline time.Time
+	if directAttempted && s.readTimeout > 0 {
+		candidate := directStart.Add(s.readTimeout)
+		if ctxDeadline, hasDeadline := ctx.Deadline(); !hasDeadline || candidate.Before(ctxDeadline) {
+			firstReadDeadline = candidate
+			ctx = client.WithOnceAttemptDeadline(ctx, firstReadDeadline)
+		}
 	}
 	if fallbackRC.Active {
 		ctx = client.WithSkipOnceRequestWaitRC(ctx, fallbackRC)
@@ -867,7 +876,7 @@ func (s *KVSnapshot) getWithBuf(ctx context.Context, k []byte, dst []byte, optio
 		bo.SetCtx(interceptor.WithRPCInterceptor(bo.GetCtx(), s.mu.interceptor))
 	}
 	s.mu.RUnlock()
-	entry, err = s.get(ctx, bo, k, opt)
+	entry, err = s.getWithFirstReadDeadline(ctx, bo, k, opt, firstReadDeadline)
 	s.recordBackoffInfo(bo)
 	if err != nil {
 		return kv.ValueEntry{}, err
@@ -898,7 +907,11 @@ type noTracingSpanContext interface {
 // Called with s.mu.RLock held. Releases s.mu.RUnlock ONLY when handled == true;
 // when handled == false, s.mu.RLock remains held for the caller's fallback path
 // and fallbackRC carries any pre-charged BeginLocalDirectGetRC state.
-func (s *KVSnapshot) tryLocalGetDirectLocked(ctx context.Context, k []byte, opt kv.GetOptions, dst []byte) (kv.ValueEntry, bool, client.LocalDirectFallbackRC, error) {
+// directAttempted is true (with directStart recorded right before direct local
+// RC wait / CallGetDirectSync runs) only when direct local execution actually
+// started, not on pre-execution skips (cold cache, remote leader, stale/follower
+// read, StoreLimit > 0, etc.).
+func (s *KVSnapshot) tryLocalGetDirectLocked(ctx context.Context, k []byte, opt kv.GetOptions, dst []byte) (kv.ValueEntry, bool, bool, time.Time, client.LocalDirectFallbackRC, error) {
 	unlocked := false
 	defer func() {
 		if r := recover(); r != nil {
@@ -911,15 +924,15 @@ func (s *KVSnapshot) tryLocalGetDirectLocked(ctx context.Context, k []byte, opt 
 
 	ls := client.ResolveDirectLocalStore(s.store.GetTiKVClient())
 	if ls == nil {
-		return kv.ValueEntry{}, false, client.LocalDirectFallbackRC{}, nil
+		return kv.ValueEntry{}, false, false, time.Time{}, client.LocalDirectFallbackRC{}, nil
 	}
 	directStore, ok := ls.(client.LocalDirectGetStore)
 	if !ok {
-		return kv.ValueEntry{}, false, client.LocalDirectFallbackRC{}, nil
+		return kv.ValueEntry{}, false, false, time.Time{}, client.LocalDirectFallbackRC{}, nil
 	}
 	rc := s.store.GetRegionCache()
 	if rc == nil {
-		return kv.ValueEntry{}, false, client.LocalDirectFallbackRC{}, nil
+		return kv.ValueEntry{}, false, false, time.Time{}, client.LocalDirectFallbackRC{}, nil
 	}
 	// Note: s.mu.resourceGroupTagger is intentionally NOT rejected here because TiDB
 	// unconditionally attaches a ResourceGroupTagger on every PointGet even when TopSQL
@@ -933,31 +946,31 @@ func (s *KVSnapshot) tryLocalGetDirectLocked(ctx context.Context, k []byte, opt 
 		len(s.mu.matchStoreLabels) > 0 ||
 		s.mu.interceptor != nil ||
 		len(s.mu.resourceGroupTag) != 0 {
-		return kv.ValueEntry{}, false, client.LocalDirectFallbackRC{}, nil
+		return kv.ValueEntry{}, false, false, time.Time{}, client.LocalDirectFallbackRC{}, nil
 	}
 	if !s.committedLocks.IsEmpty() {
-		return kv.ValueEntry{}, false, client.LocalDirectFallbackRC{}, nil
+		return kv.ValueEntry{}, false, false, time.Time{}, client.LocalDirectFallbackRC{}, nil
 	}
 	if ctx.Value(locate.RPCCancellerCtxKey{}) != nil ||
 		interceptor.GetRPCInterceptorFromCtx(ctx) != nil ||
 		util.TraceExecDetailsEnabled(ctx) ||
 		trace.IsCategoryEnabled(trace.CategoryKVRequest) {
-		return kv.ValueEntry{}, false, client.LocalDirectFallbackRC{}, nil
+		return kv.ValueEntry{}, false, false, time.Time{}, client.LocalDirectFallbackRC{}, nil
 	}
 	if fast, ok := ctx.(noTracingSpanContext); !ok || !fast.HasNoTracingSpan() {
 		if span := opentracing.SpanFromContext(ctx); span != nil && span.Tracer() != nil {
-			return kv.ValueEntry{}, false, client.LocalDirectFallbackRC{}, nil
+			return kv.ValueEntry{}, false, false, time.Time{}, client.LocalDirectFallbackRC{}, nil
 		}
 	}
 	if s.vars != nil && ((s.vars.Killed != nil && atomic.LoadUint32(s.vars.Killed) != 0) || s.vars.KillSignalHandler != nil) {
-		return kv.ValueEntry{}, false, client.LocalDirectFallbackRC{}, nil
+		return kv.ValueEntry{}, false, false, time.Time{}, client.LocalDirectFallbackRC{}, nil
 	}
 	sc := localDirectGetScratchPool.Get().(*localDirectGetScratch)
 	defer releaseLocalDirectGetScratch(sc)
 	dReq := &sc.req
 	nLocks, fit := s.resolvedLocks.CopyInto(dReq.ResolvedLocks[:])
 	if !fit {
-		return kv.ValueEntry{}, false, client.LocalDirectFallbackRC{}, nil
+		return kv.ValueEntry{}, false, false, time.Time{}, client.LocalDirectFallbackRC{}, nil
 	}
 	dReq.ResolvedLocksLen = uint8(nLocks)
 	dReq.ClusterID = rc.ClusterID()
@@ -991,7 +1004,7 @@ func (s *KVSnapshot) tryLocalGetDirectLocked(ctx context.Context, k []byte, opt 
 	if !cachedOK {
 		s.mu.RLock()
 		unlocked = false
-		return kv.ValueEntry{}, false, client.LocalDirectFallbackRC{}, nil
+		return kv.ValueEntry{}, false, false, time.Time{}, client.LocalDirectFallbackRC{}, nil
 	}
 	dReq.RegionID = regionID
 	dReq.EpochConfVer = confVer
@@ -1003,20 +1016,21 @@ func (s *KVSnapshot) tryLocalGetDirectLocked(ctx context.Context, k []byte, opt 
 	if s.version != math.MaxUint64 {
 		if orc := s.store.GetOracle(); orc != nil {
 			if err := orc.ValidateReadTS(ctx, s.version, false, &oracle.Option{TxnScope: txnScope}); err != nil {
-				return kv.ValueEntry{}, true, client.LocalDirectFallbackRC{}, err
+				return kv.ValueEntry{}, true, false, time.Time{}, client.LocalDirectFallbackRC{}, err
 			}
 		}
 	}
 
+	directStart := time.Now()
 	rcState := &sc.rcState
 	if err := client.BeginLocalDirectGetRC(ctx, dReq, accessLocation, rcState); err != nil {
-		return kv.ValueEntry{}, true, client.LocalDirectFallbackRC{}, err
+		return kv.ValueEntry{}, true, true, directStart, client.LocalDirectFallbackRC{}, err
 	}
 	// Re-check after blocking RC wait in case RPCClient.Close() ran concurrently.
 	if client.ResolveDirectLocalStore(s.store.GetTiKVClient()) == nil {
 		s.mu.RLock()
 		unlocked = false
-		return kv.ValueEntry{}, false, rcState.FallbackRC(), nil
+		return kv.ValueEntry{}, false, true, directStart, rcState.FallbackRC(), nil
 	}
 	start := time.Now()
 	dResp := &sc.resp
@@ -1029,17 +1043,17 @@ func (s *KVSnapshot) tryLocalGetDirectLocked(ctx context.Context, k []byte, opt 
 			client.RecordLocalDirectCmdFallback(tikvrpc.CmdGet)
 			s.mu.RLock()
 			unlocked = false
-			return kv.ValueEntry{}, false, rcState.FallbackRC(), nil
+			return kv.ValueEntry{}, false, true, directStart, rcState.FallbackRC(), nil
 		}
 		client.RecordLocalDirectCmdErr(tikvrpc.CmdGet)
-		return kv.ValueEntry{}, true, client.LocalDirectFallbackRC{}, err
+		return kv.ValueEntry{}, true, true, directStart, client.LocalDirectFallbackRC{}, err
 	}
 	if !handled {
 		s.mu.RLock()
 		unlocked = false
 		fb := rcState.FallbackRC()
 		fb.SkipOnceFastGet = true
-		return kv.ValueEntry{}, false, fb, nil
+		return kv.ValueEntry{}, false, true, directStart, fb, nil
 	}
 	elapsed := time.Since(start)
 	client.RecordLocalDirectCmdOK(tikvrpc.CmdGet, elapsed)
@@ -1049,7 +1063,7 @@ func (s *KVSnapshot) tryLocalGetDirectLocked(ctx context.Context, k []byte, opt 
 		}
 	}
 	if err := client.EndLocalDirectGetRC(ctx, rcState, dResp); err != nil {
-		return kv.ValueEntry{}, true, client.LocalDirectFallbackRC{}, err
+		return kv.ValueEntry{}, true, true, directStart, client.LocalDirectFallbackRC{}, err
 	}
 	found := !dResp.NotFound && len(dResp.Value) > 0
 	if found && !resourcecontrol.ShouldBypassSource(dReq.RequestSource) {
@@ -1092,12 +1106,16 @@ func (s *KVSnapshot) tryLocalGetDirectLocked(ctx context.Context, k []byte, opt 
 	}
 	metrics.ObserveReadSLI(uint64(len(dResp.Value)), float64(dResp.TotalRPCWallTimeNs)/1e9, float64(dResp.ProcessedVersionsSize))
 	if !found {
-		return kv.ValueEntry{}, true, client.LocalDirectFallbackRC{}, nil
+		return kv.ValueEntry{}, true, true, directStart, client.LocalDirectFallbackRC{}, nil
 	}
-	return kv.ValueEntry{Value: dResp.Value, CommitTS: dResp.CommitTS}, true, client.LocalDirectFallbackRC{}, nil
+	return kv.ValueEntry{Value: dResp.Value, CommitTS: dResp.CommitTS}, true, true, directStart, client.LocalDirectFallbackRC{}, nil
 }
 
 func (s *KVSnapshot) get(ctx context.Context, bo *retry.Backoffer, k []byte, opt kv.GetOptions) (kv.ValueEntry, error) {
+	return s.getWithFirstReadDeadline(ctx, bo, k, opt, time.Time{})
+}
+
+func (s *KVSnapshot) getWithFirstReadDeadline(ctx context.Context, bo *retry.Backoffer, k []byte, opt kv.GetOptions, firstReadDeadline time.Time) (kv.ValueEntry, error) {
 	if span := opentracing.SpanFromContext(ctx); span != nil && span.Tracer() != nil {
 		span1 := span.Tracer().StartSpan("tikvSnapshot.get", opentracing.ChildOf(span.Context()))
 		defer span1.Finish()
@@ -1167,7 +1185,26 @@ func (s *KVSnapshot) get(ctx context.Context, bo *retry.Backoffer, k []byte, opt
 		if useConfigurableKVTimeout && s.readTimeout > 0 {
 			useConfigurableKVTimeout = false
 			timeout = s.readTimeout
+			if !firstReadDeadline.IsZero() {
+				rem := time.Until(firstReadDeadline)
+				if rem <= 0 {
+					client.ConsumeOnceAttemptDeadline(ctx)
+					if err := ctx.Err(); err != nil {
+						return kv.ValueEntry{}, errors.WithStack(err)
+					}
+					if val, fpErr := util.EvalFailpoint("noRetryOnRpcError"); fpErr == nil && val.(bool) {
+						return kv.ValueEntry{}, errors.WithStack(context.DeadlineExceeded)
+					}
+					// Round 1's configurable read timeout already expired during the
+					// direct local miss: advance directly to round 2 (ReadTimeoutShort)
+					// without calling SendReqCtx with a negative timeout.
+					timeout = client.ReadTimeoutShort
+				} else if rem < timeout {
+					timeout = rem
+				}
+			}
 		}
+		req.ReplicaRead = !req.StaleRead && req.ReplicaReadType.IsFollowerRead()
 		req.MaxExecutionDurationMs = timeoutMillis(timeout)
 		resp, _, _, err := cli.SendReqCtx(bo, req, loc.Region, timeout, tikvrpc.TiKV, "", ops...)
 		if err != nil {
