@@ -16,6 +16,7 @@ package client
 
 import (
 	"context"
+	"reflect"
 	"runtime/trace"
 	"sync"
 	"sync/atomic"
@@ -307,22 +308,6 @@ func RecordLocalDirectCmdFallback(cmd tikvrpc.CmdType) {
 // feedback (not ready, or health feedback disabled).
 const localFeedbackRetry = 10 * time.Second
 
-// maybeLocalHealthFeedback delivers the local store's health feedback when it
-// is due, or at once for an explicit GetHealthFeedback request (as TiKV
-// attaches it to the stream for one). One caller at a time fetches it; the
-// others return at once.
-func updateMaxInt64(v *atomic.Int64, candidate int64) {
-	for {
-		cur := v.Load()
-		if cur >= candidate {
-			return
-		}
-		if v.CompareAndSwap(cur, candidate) {
-			return
-		}
-	}
-}
-
 func releaseEncodedBatchCmd(req *tikvpb.BatchCommandsRequest_Request) {
 	if req == nil {
 		return
@@ -333,8 +318,12 @@ func releaseEncodedBatchCmd(req *tikvpb.BatchCommandsRequest_Request) {
 	}
 }
 
+// maybeLocalHealthFeedback delivers the local store's health feedback when it
+// is due, or at once for an explicit GetHealthFeedback request (as TiKV
+// attaches it to the stream for one). One caller at a time fetches it; the
+// others return at once.
 func (c *RPCClient) maybeLocalHealthFeedback(store LocalStore, cmd tikvrpc.CmdType, resp *tikvrpc.Response) {
-	if c.option == nil {
+	if c == nil || c.option == nil {
 		return
 	}
 	h := c.eventListener.Load()
@@ -356,24 +345,112 @@ func (c *RPCClient) maybeLocalHealthFeedback(store LocalStore, cmd tikvrpc.CmdTy
 		return
 	}
 	at := &c.option.localFeedbackAt
-	next := at.Load()
 	now := time.Now().UnixNano()
-	if cmd != tikvrpc.CmdGetHealthFeedback &&
-		(now < next || !at.CompareAndSwap(next, now+int64(localFeedbackRetry))) {
-		return
+	if cmd != tikvrpc.CmdGetHealthFeedback {
+		if now < at.Load() {
+			return
+		}
+		if !c.option.localFeedbackInFlight.CompareAndSwap(false, true) {
+			return
+		}
+		defer c.option.localFeedbackInFlight.Store(false)
+		now = time.Now().UnixNano()
+		if now < at.Load() {
+			return
+		}
 	}
 	feedback, interval, err := r.HealthFeedback()
 	if err != nil || feedback == nil {
+		if cmd != tikvrpc.CmdGetHealthFeedback {
+			at.Store(time.Now().UnixNano() + int64(localFeedbackRetry))
+		}
 		return
 	}
+	nextDue := time.Now().UnixNano()
 	if interval > 0 {
-		updateMaxInt64(at, now+int64(interval))
+		at.Store(nextDue + int64(interval))
+	} else if cmd != tikvrpc.CmdGetHealthFeedback {
+		at.Store(nextDue + int64(localFeedbackRetry))
 	}
 	(*h).OnHealthFeedback(feedback)
 }
 
+// SampleLocalHealthFeedback triggers a rate-limited local store health-feedback
+// fetch after a direct local request succeeds outside SendRequest.
+func (c *RPCClient) SampleLocalHealthFeedback(store LocalStore, cmd tikvrpc.CmdType) {
+	if c == nil || c.closed.Load() || store == nil {
+		return
+	}
+	c.maybeLocalHealthFeedback(store, cmd, nil)
+}
+
+// localSamplers maps a LocalStore to the RPCClient that last resolved it
+// through DirectLocalStore. Direct calls resolve their store through the
+// Client chain, which wrappers forward (TiDB's trace injector forwards
+// DirectLocalStore but no other tidb-one method), so the same resolution
+// reaches the RPCClient that owns the feedback schedule and listener.
+var localSamplers sync.Map // LocalStore -> *RPCClient
+
+func (c *RPCClient) rememberLocalSampler(store LocalStore, comparable bool) LocalStore {
+	if store == nil {
+		return nil
+	}
+	if c.closed.Load() {
+		return nil
+	}
+	if !comparable {
+		if c.closed.Load() {
+			return nil
+		}
+		return store
+	}
+	if v, ok := localSamplers.Load(store); !ok || v != c {
+		localSamplers.Store(store, c)
+	}
+	if c.closed.Load() {
+		c.forgetLocalSamplers()
+		return nil
+	}
+	return store
+}
+
+func (c *RPCClient) forgetLocalSamplers() {
+	localSamplers.Range(func(k, v any) bool {
+		if v == c {
+			localSamplers.CompareAndDelete(k, c)
+		}
+		return true
+	})
+}
+
+type localHealthFeedbackSampler interface {
+	SampleLocalHealthFeedback(LocalStore, tikvrpc.CmdType)
+}
+
+// MaybeSampleLocalHealthFeedback triggers rate-limited local health-feedback
+// sampling after a direct local request on store succeeds. Standard client-go
+// wrappers forward directly to their owning *RPCClient without global map
+// collision or hot-path reflection; foreign wrappers that only forward
+// DirectLocalStore fall back to localSamplers.
+func MaybeSampleLocalHealthFeedback(cli Client, store LocalStore, cmd tikvrpc.CmdType) {
+	if cli == nil || store == nil {
+		return
+	}
+	if sampler, ok := cli.(localHealthFeedbackSampler); ok {
+		sampler.SampleLocalHealthFeedback(store, cmd)
+		return
+	}
+	if !reflect.TypeOf(store).Comparable() {
+		return
+	}
+	if v, ok := localSamplers.Load(store); ok {
+		v.(*RPCClient).SampleLocalHealthFeedback(store, cmd)
+	}
+}
+
 type localStoreHolder struct {
-	store LocalStore
+	store      LocalStore
+	comparable bool
 }
 
 var defaultLocalStore atomic.Pointer[localStoreHolder]
@@ -387,7 +464,10 @@ func SetDefaultLocalStore(store LocalStore) {
 		defaultLocalStore.Store(nil)
 		return
 	}
-	defaultLocalStore.Store(&localStoreHolder{store: store})
+	defaultLocalStore.Store(&localStoreHolder{
+		store:      store,
+		comparable: reflect.TypeOf(store).Comparable(),
+	})
 }
 
 // HasDefaultLocalStore reports whether a process-wide embedded local store is
@@ -407,9 +487,11 @@ func GetDefaultLocalStore() LocalStore {
 // WithLocalStore sets the in-process store of the client. It overrides the
 // process-wide default.
 func WithLocalStore(store LocalStore) Opt {
+	comparable := store != nil && reflect.TypeOf(store).Comparable()
 	return func(c *option) {
 		c.localStore = store
 		c.localStoreSet = true
+		c.localStoreComparable = comparable
 	}
 }
 
@@ -420,10 +502,18 @@ func (c *RPCClient) DirectLocalStore() LocalStore {
 	if c == nil || c.closed.Load() {
 		return nil
 	}
+	var (
+		store      LocalStore
+		comparable bool
+	)
 	if c.option != nil && c.option.localStoreSet {
-		return c.option.localStore
+		store = c.option.localStore
+		comparable = c.option.localStoreComparable
+	} else if h := defaultLocalStore.Load(); h != nil {
+		store = h.store
+		comparable = h.comparable
 	}
-	return GetDefaultLocalStore()
+	return c.rememberLocalSampler(store, comparable)
 }
 
 // ResolveDirectLocalStore returns the LocalStore bound to cli when cli is a

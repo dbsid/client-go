@@ -58,6 +58,12 @@ func (r interceptedClient) DirectLocalStore() LocalStore {
 	return nil
 }
 
+// SampleLocalHealthFeedback delegates direct local health-feedback sampling
+// through the wrapped client chain without global map lookup or reflection.
+func (r interceptedClient) SampleLocalHealthFeedback(store LocalStore, cmd tikvrpc.CmdType) {
+	MaybeSampleLocalHealthFeedback(r.Client, store, cmd)
+}
+
 func (r interceptedClient) SendRequest(ctx context.Context, addr string, req *tikvrpc.Request, timeout time.Duration) (resp *tikvrpc.Response, err error) {
 	var (
 		ruDetails             *util.RUDetails

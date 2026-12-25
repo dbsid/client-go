@@ -167,11 +167,13 @@ type option struct {
 	localAsyncMaxWorkers int
 	localAsyncMaxQueue   int
 	// localStore serves requests to an in-process TiKV without gRPC.
-	localStore    LocalStore
-	localStoreSet bool
+	localStore           LocalStore
+	localStoreSet        bool
+	localStoreComparable bool
 	// localFeedbackAt is when to ask the local store for health feedback next
 	// (unix nanoseconds).
-	localFeedbackAt atomic.Int64
+	localFeedbackAt       atomic.Int64
+	localFeedbackInFlight atomic.Bool
 }
 
 // Opt is the option for the client.
@@ -710,6 +712,7 @@ func isMVMaintenanceRequestSource(source string) bool {
 func (c *RPCClient) Close() error {
 	// TODO: add a unit test for SendRequest After Closed
 	c.closeConns()
+	c.forgetLocalSamplers()
 	c.connMonitor.Stop()
 	return nil
 }

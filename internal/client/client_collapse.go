@@ -69,6 +69,12 @@ func (r reqCollapse) DirectLocalStore() LocalStore {
 	return nil
 }
 
+// SampleLocalHealthFeedback delegates direct local health-feedback sampling
+// through the wrapped client chain without global map lookup or reflection.
+func (r reqCollapse) SampleLocalHealthFeedback(store LocalStore, cmd tikvrpc.CmdType) {
+	MaybeSampleLocalHealthFeedback(r.Client, store, cmd)
+}
+
 func (r reqCollapse) Close() error {
 	if r.Client == nil {
 		panic("client should not be nil")
